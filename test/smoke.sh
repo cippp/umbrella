@@ -53,7 +53,7 @@ compositor_running() {
 
 wait_for "the compositor never created the control socket" socket_exists
 
-python3 - "$FX_TEST_CONTROL" "$toplevel" <<'PY'
+python3 - "$FX_TEST_CONTROL" "$toplevel" "$tmp/dump.ppm" <<'PY'
 import socket, sys, time
 
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -94,7 +94,33 @@ command("spawn_client %s" % sys.argv[2], b"OK spawn_client 1")
 # And a frame that is actually committed after all of it
 command("settle", b"OK settle")
 
+# Scenario commands: a window can be placed, the effects can be switched on
+# without a rebuild, and a frame can be written out
+command("move 1 10 20", b"OK move")
+command("set_effects blur 2 6 shadow 8 radius 4", b"OK set_effects")
+command("set_effects", b"blur 2 6")
+command("dump_framebuffer - %s" % sys.argv[3], b"OK dump_framebuffer")
+
 command("quit", b"OK quit")
+PY
+
+# The capture is a PPM of the output the scenario asked for: the header says so,
+# and the pixel data has to be all there
+python3 - "$tmp/dump.ppm" 320 200 <<'PY'
+import sys
+
+path, want_w, want_h = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+with open(path, "rb") as f:
+    data = f.read()
+magic, dims, maxval = data.split(b"\n", 3)[:3]
+if magic != b"P6" or maxval != b"255":
+    sys.exit("smoke: %s is not a P6 PPM" % path)
+w, h = (int(v) for v in dims.split(b" "))
+if (w, h) != (want_w, want_h):
+    sys.exit("smoke: the dump is %dx%d, the output is %dx%d"
+             % (w, h, want_w, want_h))
+if len(data) != len(magic) + len(dims) + len(maxval) + 3 + w * h * 3:
+    sys.exit("smoke: the dump is truncated")
 PY
 
 # It has to leave by itself: a compositor that answers but never terminates

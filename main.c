@@ -23,6 +23,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <drm_fourcc.h>
 #include <wayland-server-core.h>
 #include <wlr/backend/headless.h>
 #include <wlr/render/allocator.h>
@@ -61,9 +62,19 @@ struct client {
 	struct wm *wm;
 	int id;
 	struct wlr_xdg_toplevel *toplevel;
+	// The window and its effects share this node, so moving the window moves
+	// the decorations with it
+	struct wlr_scene_tree *group;
 	struct wlr_scene_tree *scene_tree;
+	struct wlr_scene_blur *blur;
+	struct wlr_scene_shadow *shadow;
 
+	struct wl_listener map;
 	struct wl_listener destroy;
+	// Until the first commit the xdg surface is not initialized, and it cannot be
+	// configured before that
+	struct wl_listener initial_commit;
+	bool initial_commit_added;
 
 	struct wl_list link; // wm.clients
 };
@@ -95,6 +106,22 @@ struct wm {
 	// "settle" is answered at the next committed frame, not when it arrives
 	bool settle_pending;
 	struct wlr_output *settle_output;
+
+	// "dump_framebuffer": the same wait, plus the pixels of that frame
+	bool dump_pending;
+	struct wlr_output *dump_output;
+	char dump_path[4096];
+	// The name the request came in under, so the reply says "OK dump" to `dump`
+	// and "OK dump_framebuffer" to the harness' own name
+	char dump_command[32];
+
+	// The effects a scenario asked for, applied to every window as it maps and
+	// to the ones that are already mapped. 0 everywhere means "no effects":
+	// the nodes are destroyed, not just drawn invisible.
+	int blur_passes;
+	int blur_radius;
+	float shadow_sigma;
+	int corner_radius;
 };
 
 /* Destroys whatever exists, in the order wlroots wants: no listener may be left
@@ -148,14 +175,91 @@ static void handle_output_frame(struct wl_listener *listener, void *data) {
 	wlr_scene_output_send_frame_done(output->scene_output, &now);
 }
 
-/* The answer to "settle": the frame it was waiting for has been committed, so
- * everything the harness did before it is on screen. */
+/*
+ * The pixels of a rendered frame, as PPM (P6): simple, dependency-free, and
+ * convertible with any image tool. The readback format is not the same on both
+ * renderers (GLES2 reports what it read, Vulkan the texture's own), so the
+ * bytes are taken in the order the format names rather than in the order one
+ * renderer happens to produce them.
+ */
+static bool write_ppm(struct wlr_renderer *renderer, struct wlr_buffer *buffer,
+		const char *path) {
+	struct wlr_texture *texture = wlr_texture_from_buffer(renderer, buffer);
+	if (texture == NULL) {
+		return false;
+	}
+
+	int width = (int)texture->width;
+	int height = (int)texture->height;
+	if (width <= 0 || height <= 0) {
+		wlr_texture_destroy(texture);
+		return false;
+	}
+
+	uint32_t format = wlr_texture_preferred_read_format(texture);
+	size_t bpp = (format == DRM_FORMAT_BGR888 || format == DRM_FORMAT_RGB888)
+		? 3 : 4;
+	size_t stride = (size_t)width * bpp;
+	unsigned char *data = calloc(1, stride * (size_t)height);
+	if (data == NULL) {
+		wlr_texture_destroy(texture);
+		return false;
+	}
+
+	bool read = wlr_texture_read_pixels(texture,
+		&(struct wlr_texture_read_pixels_options) {
+			.data = data,
+			.format = format,
+			.stride = stride,
+			.src_box = {0, 0, width, height},
+		});
+	wlr_texture_destroy(texture);
+
+	bool written = false;
+	if (read) {
+		FILE *f = fopen(path, "wb");
+		if (f != NULL) {
+			fprintf(f, "P6\n%d %d\n255\n", width, height);
+			for (int y = 0; y < height; y++) {
+				for (int x = 0; x < width; x++) {
+					unsigned char *px = data + stride * (size_t)y + (size_t)x * bpp;
+					unsigned char rgb[3];
+					switch (format) {
+					case DRM_FORMAT_XRGB8888:
+					case DRM_FORMAT_ARGB8888:
+					case DRM_FORMAT_BGR888:
+						rgb[0] = px[2];
+						rgb[1] = px[1];
+						rgb[2] = px[0];
+						break;
+					default:
+						rgb[0] = px[0];
+						rgb[1] = px[1];
+						rgb[2] = px[2];
+						break;
+					}
+					fwrite(rgb, 1, sizeof(rgb), f);
+				}
+			}
+			fclose(f);
+			written = true;
+		}
+	}
+
+	free(data);
+	return written;
+}
+
+/* The answer to "settle" and to "dump_framebuffer": the frame they were waiting
+ * for has been committed, so everything the harness did before is on screen. */
 static void handle_output_commit(struct wl_listener *listener, void *data) {
 	struct output *output = wl_container_of(listener, output, commit);
 	struct wm *wm = output->wm;
 	struct wlr_output_event_commit *event = data;
 
-	if (!wm->settle_pending || output->wlr_output != wm->settle_output) {
+	bool settling = wm->settle_pending && output->wlr_output == wm->settle_output;
+	bool dumping = wm->dump_pending && output->wlr_output == wm->dump_output;
+	if (!settling && !dumping) {
 		return;
 	}
 	if (event->state == NULL ||
@@ -163,9 +267,26 @@ static void handle_output_commit(struct wl_listener *listener, void *data) {
 		return;
 	}
 
-	wm->settle_pending = false;
-	control_reply_ok(wm->control, "settle");
-	control_reply_send(wm->control);
+	if (dumping) {
+		wm->dump_pending = false;
+		wm->dump_output = NULL;
+		// The buffer of a commit is still valid here: wlroots unlocks it after
+		// the event
+		if (write_ppm(output->wlr_output->renderer, event->state->buffer,
+				wm->dump_path)) {
+			control_reply_ok(wm->control, wm->dump_command);
+		} else {
+			control_reply_err(wm->control, wm->dump_command, "readback failed");
+		}
+		control_reply_send(wm->control);
+	}
+
+	if (settling) {
+		wm->settle_pending = false;
+		wm->settle_output = NULL;
+		control_reply_ok(wm->control, "settle");
+		control_reply_send(wm->control);
+	}
 }
 
 static void handle_output_destroy(struct wl_listener *listener, void *data) {
@@ -173,6 +294,11 @@ static void handle_output_destroy(struct wl_listener *listener, void *data) {
 	if (output->wm->settle_output == output->wlr_output) {
 		output->wm->settle_pending = false;
 		output->wm->settle_output = NULL;
+	}
+	if (output->wm->dump_output == output->wlr_output) {
+		// The frame that would have answered it is not coming
+		output->wm->dump_pending = false;
+		output->wm->dump_output = NULL;
 	}
 	wl_list_remove(&output->frame.link);
 	wl_list_remove(&output->commit.link);
@@ -230,8 +356,100 @@ static void handle_new_output(struct wl_listener *listener, void *data) {
 	add_output(wm, data);
 }
 
+static void set_corner_radii(struct wlr_scene_buffer *buffer, int sx, int sy,
+		void *data) {
+	int radius = *(const int *)data;
+	wlr_scene_buffer_set_corner_radii(buffer, corner_radii_all(radius));
+}
+
+/* Destroys the effect nodes of a client. "The effect is off" means the nodes are
+ * gone, not that they draw nothing: an invisible blur still sits in the render
+ * list and still blocks direct scanout. */
+static void client_clear_effects(struct client *client) {
+	if (client->blur != NULL) {
+		wlr_scene_node_destroy(&client->blur->node);
+		client->blur = NULL;
+	}
+	if (client->shadow != NULL) {
+		wlr_scene_node_destroy(&client->shadow->node);
+		client->shadow = NULL;
+	}
+}
+
+/* Applies the effects the scenario asked for to one window, in rendering order:
+ * shadow, then the blur of the backdrop, then the window itself. The group's
+ * children are re-created in that order every time, because the scene renders
+ * them in insertion order. */
+static void client_apply_effects(struct client *client) {
+	struct wm *wm = client->wm;
+	struct wlr_surface *surface = client->toplevel->base->surface;
+	int width = surface->current.width;
+	int height = surface->current.height;
+
+	client_clear_effects(client);
+	if (width <= 0 || height <= 0) {
+		return;
+	}
+
+	if (wm->shadow_sigma > 0.0f) {
+		int grow = (int)(wm->shadow_sigma * 2.0f);
+		client->shadow = wlr_scene_shadow_create(&wm->scene->tree,
+			width + grow, height + grow, wm->corner_radius, wm->shadow_sigma,
+			(const float[4]) {0.0f, 0.0f, 0.0f, 0.5f});
+		if (client->shadow != NULL) {
+			// It belongs to the window's group, behind everything else in it
+			wlr_scene_node_reparent(&client->shadow->node, client->group);
+			wlr_scene_node_set_position(&client->shadow->node, -grow / 2, -grow / 2);
+		}
+	}
+
+	if (wm->blur_passes > 0 && wm->blur_radius > 0) {
+		client->blur = wlr_scene_blur_create(client->group, width, height);
+	}
+
+	wlr_scene_node_for_each_buffer(&client->scene_tree->node, set_corner_radii,
+		&wm->corner_radius);
+
+	// The window is created before the effects, so it has to stay on top
+	wlr_scene_node_raise_to_top(&client->scene_tree->node);
+}
+
+static void handle_client_map(struct wl_listener *listener, void *data) {
+	struct client *client = wl_container_of(listener, client, map);
+	// A buffer is what gives the surface a size, and the effects are sized from it
+	wlr_log(WLR_DEBUG, "fx-test: client %d mapped (%dx%d)", client->id,
+		client->toplevel->base->surface->current.width,
+		client->toplevel->base->surface->current.height);
+	client_apply_effects(client);
+}
+
+/* A client does not map until it has been configured. The toplevel exists before
+ * the client's initial commit, and wlr_xdg_surface_schedule_configure() asserts
+ * on an uninitialized surface — so the configure is sent on that commit, which
+ * is the first moment it is legal.
+ *
+ * Without it every client waits forever, nothing maps, and the effects have
+ * nothing to attach to: a capture would only ever see an empty scene. */
+static void handle_client_initial_commit(struct wl_listener *listener, void *data) {
+	struct client *client = wl_container_of(listener, client, initial_commit);
+
+	if (!client->toplevel->base->initialized) {
+		return;
+	}
+	wl_list_remove(&client->initial_commit.link);
+	client->initial_commit_added = false;
+
+	// 0x0 is "size yourself": this WM does not arrange anything
+	wlr_xdg_toplevel_set_size(client->toplevel, 0, 0);
+	wlr_xdg_surface_schedule_configure(client->toplevel->base);
+}
+
 static void handle_client_destroy(struct wl_listener *listener, void *data) {
 	struct client *client = wl_container_of(listener, client, destroy);
+	if (client->initial_commit_added) {
+		wl_list_remove(&client->initial_commit.link);
+	}
+	wl_list_remove(&client->map.link);
 	wl_list_remove(&client->destroy.link);
 	wl_list_remove(&client->link);
 	free(client);
@@ -254,15 +472,27 @@ static void handle_new_toplevel(struct wl_listener *listener, void *data) {
 	client->wm = wm;
 	client->id = ++wm->next_client_id;
 	client->toplevel = toplevel;
-	client->scene_tree = wlr_scene_xdg_surface_create(&wm->scene->tree,
+	client->group = wlr_scene_tree_create(&wm->scene->tree);
+	if (client->group == NULL) {
+		free(client);
+		return;
+	}
+	client->scene_tree = wlr_scene_xdg_surface_create(client->group,
 		toplevel->base);
 	if (client->scene_tree == NULL) {
+		wlr_scene_node_destroy(&client->group->node);
 		free(client);
 		return;
 	}
 
+	client->map.notify = handle_client_map;
+	wl_signal_add(&toplevel->base->surface->events.map, &client->map);
 	client->destroy.notify = handle_client_destroy;
 	wl_signal_add(&toplevel->events.destroy, &client->destroy);
+	client->initial_commit.notify = handle_client_initial_commit;
+	wl_signal_add(&toplevel->base->surface->events.commit,
+		&client->initial_commit);
+	client->initial_commit_added = true;
 	wl_list_insert(&wm->clients, &client->link);
 
 	wlr_log(WLR_DEBUG, "fx-test: client %d", client->id);
@@ -359,6 +589,146 @@ static void cmd_settle(struct control *control, int argc, char **argv, void *dat
 	wlr_output_schedule_frame(output->wlr_output);
 }
 
+static struct client *find_client(struct wm *wm, int id) {
+	struct client *client;
+	wl_list_for_each(client, &wm->clients, link) {
+		if (client->id == id) {
+			return client;
+		}
+	}
+	return NULL;
+}
+
+/* Puts a window at a position, decorations included: they are children of the
+ * client's group, so they follow without a second command. */
+static void cmd_move(struct control *control, int argc, char **argv, void *data) {
+	struct wm *wm = data;
+
+	if (argc != 4) {
+		control_reply_err(control, argv[0], "usage: move <id> <x> <y>");
+		return;
+	}
+	struct client *client = find_client(wm, atoi(argv[1]));
+	if (client == NULL) {
+		control_reply_err(control, argv[0], "no client %s", argv[1]);
+		return;
+	}
+
+	wlr_scene_node_set_position(&client->group->node, atoi(argv[2]),
+		atoi(argv[3]));
+	control_reply_ok(control, argv[0]);
+}
+
+/*
+ * dump_framebuffer <output|-> <path>   (also reachable as `dump`)
+ *
+ * Renders one complete frame and writes it as PPM. `-` is the first output, so
+ * a scenario that does not care about the name does not have to learn it.
+ */
+static void cmd_dump(struct control *control, int argc, char **argv, void *data) {
+	struct wm *wm = data;
+
+	if (argc != 3) {
+		control_reply_err(control, argv[0], "usage: %s <output|-> <path>",
+			argv[0]);
+		return;
+	}
+	if (wm->dump_pending || wm->settle_pending) {
+		control_reply_err(control, argv[0], "a frame is already pending");
+		return;
+	}
+	if (wl_list_empty(&wm->outputs)) {
+		control_reply_err(control, argv[0], "no output");
+		return;
+	}
+
+	struct output *match = NULL;
+	if (strcmp(argv[1], "-") == 0) {
+		struct output *first = wl_container_of(wm->outputs.next, first, link);
+		match = first;
+	} else {
+		struct output *output;
+		wl_list_for_each(output, &wm->outputs, link) {
+			if (strcmp(output->wlr_output->name, argv[1]) == 0) {
+				match = output;
+				break;
+			}
+		}
+	}
+	if (match == NULL) {
+		control_reply_err(control, argv[0], "no output %s", argv[1]);
+		return;
+	}
+
+	// The whole output, so the capture is of a complete frame and not of the
+	// damage the compositor happened to have
+	pixman_region32_t whole;
+	pixman_region32_init_rect(&whole, 0, 0, match->wlr_output->width,
+		match->wlr_output->height);
+	wlr_scene_output_damage(match->scene_output, &whole);
+	pixman_region32_fini(&whole);
+
+	snprintf(wm->dump_path, sizeof(wm->dump_path), "%s", argv[2]);
+	snprintf(wm->dump_command, sizeof(wm->dump_command), "%s", argv[0]);
+	wm->dump_pending = true;
+	wm->dump_output = match->wlr_output;
+	wlr_output_schedule_frame(match->wlr_output);
+	// Answered at the commit, with the pixels
+}
+
+/*
+ * set_effects [blur <passes> <radius>] [shadow <sigma>] [radius <pixels>]
+ *
+ * No arguments reports the current values. Every value is applied to the
+ * windows that exist and kept for the ones that map later, and 0 removes the
+ * node rather than drawing nothing — a scenario that turns an effect off has to
+ * see the upstream path, not a cheaper one.
+ */
+static void cmd_set_effects(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc == 1) {
+		control_reply_ok(control, argv[0]);
+		control_reply(control, "blur %d %d\nshadow %g\nradius %d\n",
+			wm->blur_passes, wm->blur_radius, (double)wm->shadow_sigma,
+			wm->corner_radius);
+		return;
+	}
+
+	for (int i = 1; i < argc; ) {
+		const char *key = argv[i];
+		if (strcmp(key, "blur") == 0 && i + 2 < argc) {
+			wm->blur_passes = atoi(argv[i + 1]);
+			wm->blur_radius = atoi(argv[i + 2]);
+			i += 3;
+		} else if (strcmp(key, "shadow") == 0 && i + 1 < argc) {
+			wm->shadow_sigma = (float)atof(argv[i + 1]);
+			i += 2;
+		} else if (strcmp(key, "radius") == 0 && i + 1 < argc) {
+			wm->corner_radius = atoi(argv[i + 1]);
+			i += 2;
+		} else {
+			control_reply_err(control, argv[0],
+				"usage: set_effects [blur <passes> <radius>] [shadow <sigma>] "
+				"[radius <pixels>]");
+			return;
+		}
+	}
+
+	// The scene's parameters drive every blur node, including the ones created
+	// later, so this is set once per change
+	wlr_scene_set_blur_data(wm->scene, wm->blur_passes, wm->blur_radius, 0.0f,
+		0.0f, 1.0f, 1.0f);
+
+	struct client *client;
+	wl_list_for_each(client, &wm->clients, link) {
+		client_apply_effects(client);
+	}
+
+	control_reply_ok(control, argv[0]);
+}
+
 /* What the compositor thinks its outputs are. A scenario needs the size, and a
  * smoke test needs to see that the scene has an output at all. */
 static void cmd_outputs(struct control *control, int argc, char **argv, void *data) {
@@ -430,6 +800,15 @@ int main(int argc, char **argv) {
 		goto error_allocator;
 	}
 
+	// A capture is only worth comparing if it is the composed frame. With direct
+	// scanout on, the committed buffer is the client's, whose size can differ
+	// from the output's — the headless backend accepts any size, so a 800x600
+	// window ends up as the "output" buffer of a 400x300 screen. An existing
+	// value wins, so a scenario can still ask for the scanout path.
+	if (getenv("WLR_SCENE_DISABLE_DIRECT_SCANOUT") == NULL) {
+		setenv("WLR_SCENE_DISABLE_DIRECT_SCANOUT", "1", 0);
+	}
+
 	wm.output_layout = wlr_output_layout_create(wm.display);
 	wm.scene = wlr_scene_create();
 	if (wm.output_layout == NULL || wm.scene == NULL) {
@@ -472,6 +851,12 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "outputs", cmd_outputs, &wm);
 	control_add_command(wm.control, "spawn_client", cmd_spawn_client, &wm);
 	control_add_command(wm.control, "settle", cmd_settle, &wm);
+	control_add_command(wm.control, "move", cmd_move, &wm);
+	control_add_command(wm.control, "set_effects", cmd_set_effects, &wm);
+	// The harness and the old scenarios say dump_framebuffer; a scenario written
+	// for this project should not have to
+	control_add_command(wm.control, "dump_framebuffer", cmd_dump, &wm);
+	control_add_command(wm.control, "dump", cmd_dump, &wm);
 	control_add_command(wm.control, "quit", cmd_quit, &wm);
 
 	// The output is created after the listeners, so it goes through add_output()
