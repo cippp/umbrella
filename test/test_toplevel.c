@@ -5,7 +5,12 @@
  * are still tested on a real client's surface, only now the content is
  * something the test chose.
  *
- *   test-toplevel [--size WxH] [--color RRGGBB]
+ *   test-toplevel [--size WxH] [--color RRGGBB[AA]]
+ *
+ * The colour takes an alpha as a second half (`10101080`, the same value dwl's
+ * scenarios use), and then the buffer is ARGB8888 instead of XRGB8888: a
+ * translucent window is what makes the compositor blend, and a scenario that
+ * moves one compares what it composited.
  *
  * It exits on its own when the compositor goes away, so a scenario can kill the
  * compositor and be sure nothing is left behind.
@@ -26,7 +31,7 @@
 
 #define DEFAULT_WIDTH 200
 #define DEFAULT_HEIGHT 150
-#define DEFAULT_COLOR 0xffffff
+#define DEFAULT_COLOR 0xffffffff
 
 struct client {
 	struct wl_display *display;
@@ -42,6 +47,7 @@ struct client {
 	int width;
 	int height;
 	uint32_t color;
+	bool has_alpha;
 };
 
 static void handle_ping(void *data, struct xdg_wm_base *wm_base, uint32_t serial) {
@@ -130,7 +136,8 @@ static bool draw(struct client *client) {
 
 	struct wl_shm_pool *pool = wl_shm_create_pool(client->shm, fd, (int32_t)size);
 	struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, client->width,
-		client->height, stride, WL_SHM_FORMAT_XRGB8888);
+		client->height, stride,
+		client->has_alpha ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888);
 	wl_shm_pool_destroy(pool);
 	// The buffer holds the file open; the fd itself is not needed any more
 	close(fd);
@@ -183,16 +190,26 @@ static bool parse_size(const char *value, int *width, int *height) {
 	return true;
 }
 
-static bool parse_color(const char *value, uint32_t *color) {
-	if (strlen(value) != 6) {
+static bool parse_color(const char *value, uint32_t *color, bool *has_alpha) {
+	size_t len = strlen(value);
+	if (len != 6 && len != 8) {
 		return false;
 	}
 	char *end = NULL;
 	unsigned long parsed = strtoul(value, &end, 16);
-	if (end == value || *end != '\0' || parsed > 0xffffff) {
+	if (end == value || *end != '\0') {
 		return false;
 	}
-	*color = (uint32_t)parsed;
+	// The buffer word is 0xAARRGGBB in the shm formats, so the digits have to be
+	// rearranged: RRGGBBAA on the command line, alpha first in the word
+	uint32_t rgb = (uint32_t)parsed;
+	uint32_t alpha = 0xff;
+	if (len == 8) {
+		alpha = rgb & 0xff;
+		rgb >>= 8;
+	}
+	*color = (alpha << 24) | rgb;
+	*has_alpha = len == 8;
 	return true;
 }
 
@@ -210,12 +227,12 @@ int main(int argc, char **argv) {
 				return 1;
 			}
 		} else if (strcmp(argv[i], "--color") == 0 && i + 1 < argc) {
-			if (!parse_color(argv[++i], &client.color)) {
-				fprintf(stderr, "test-toplevel: --color wants RRGGBB\n");
+			if (!parse_color(argv[++i], &client.color, &client.has_alpha)) {
+				fprintf(stderr, "test-toplevel: --color wants RRGGBB or RRGGBBAA\n");
 				return 1;
 			}
 		} else {
-			fprintf(stderr, "usage: %s [--size WxH] [--color RRGGBB]\n", argv[0]);
+			fprintf(stderr, "usage: %s [--size WxH] [--color RRGGBB[AA]]\n", argv[0]);
 			return 1;
 		}
 	}

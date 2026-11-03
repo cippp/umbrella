@@ -84,8 +84,10 @@ struct client {
 	struct wlr_scene_tree *scene_tree;
 	struct wlr_scene_blur *blur;
 	struct wlr_scene_shadow *shadow;
-	// Behind the window, and the only thing that says who has the focus
-	struct wlr_scene_rect *border;
+	// A frame around the window, and the only thing that says who has the
+	// focus. Four rects, not one behind the window: a window can be
+	// translucent, and a filled rect would show through it.
+	struct wlr_scene_rect *border[4];
 
 	bool mapped;
 	struct wl_listener map;
@@ -401,11 +403,17 @@ static void set_corner_radii(struct wlr_scene_buffer *buffer, int sx, int sy,
 /* Destroys the effect nodes of a client. "The effect is off" means the nodes are
  * gone, not that they draw nothing: an invisible blur still sits in the render
  * list and still blocks direct scanout. */
-static void client_clear_effects(struct client *client) {
-	if (client->border != NULL) {
-		wlr_scene_node_destroy(&client->border->node);
-		client->border = NULL;
+static void client_clear_border(struct client *client) {
+	for (size_t i = 0; i < sizeof(client->border) / sizeof(client->border[0]); i++) {
+		if (client->border[i] != NULL) {
+			wlr_scene_node_destroy(&client->border[i]->node);
+			client->border[i] = NULL;
+		}
 	}
+}
+
+static void client_clear_effects(struct client *client) {
+	client_clear_border(client);
 	if (client->blur != NULL) {
 		wlr_scene_node_destroy(&client->blur->node);
 		client->blur = NULL;
@@ -420,9 +428,11 @@ static void client_clear_effects(struct client *client) {
  * focused id every time it might have changed. */
 static void client_apply_focus(struct client *client) {
 	bool focused = client->id == client->wm->focused;
-	if (client->border != NULL) {
-		wlr_scene_rect_set_color(client->border,
-			focused ? BORDER_FOCUSED : BORDER_UNFOCUSED);
+	for (size_t i = 0; i < sizeof(client->border) / sizeof(client->border[0]); i++) {
+		if (client->border[i] != NULL) {
+			wlr_scene_rect_set_color(client->border[i],
+				focused ? BORDER_FOCUSED : BORDER_UNFOCUSED);
+		}
 	}
 	if (focused) {
 		// Stacking follows the focus, as in any WM: the window you are working
@@ -475,14 +485,25 @@ static void client_apply_effects(struct client *client) {
 		client->blur = wlr_scene_blur_create(client->group, width, height);
 	}
 
+	// The frame, as four strips outside the window: top, bottom, left, right.
 	// Above the blur (a frame that is part of the backdrop makes no sense) and
-	// below the window, which is raised last
-	client->border = wlr_scene_rect_create(client->group,
-		width + 2 * BORDER_WIDTH, height + 2 * BORDER_WIDTH,
-		client->id == wm->focused ? BORDER_FOCUSED : BORDER_UNFOCUSED);
-	if (client->border != NULL) {
-		wlr_scene_node_set_position(&client->border->node, -BORDER_WIDTH,
-			-BORDER_WIDTH);
+	// below the window, which is raised last.
+	const float *border_color = client->id == wm->focused ? BORDER_FOCUSED
+		: BORDER_UNFOCUSED;
+	const int strips[4][4] = {
+		// x, y, width, height, relative to the window
+		{-BORDER_WIDTH, -BORDER_WIDTH, width + 2 * BORDER_WIDTH, BORDER_WIDTH},
+		{-BORDER_WIDTH, height, width + 2 * BORDER_WIDTH, BORDER_WIDTH},
+		{-BORDER_WIDTH, 0, BORDER_WIDTH, height},
+		{width, 0, BORDER_WIDTH, height},
+	};
+	for (size_t i = 0; i < sizeof(strips) / sizeof(strips[0]); i++) {
+		client->border[i] = wlr_scene_rect_create(client->group, strips[i][2],
+			strips[i][3], border_color);
+		if (client->border[i] != NULL) {
+			wlr_scene_node_set_position(&client->border[i]->node, strips[i][0],
+				strips[i][1]);
+		}
 	}
 
 	wlr_scene_node_for_each_buffer(&client->scene_tree->node, set_corner_radii,

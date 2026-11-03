@@ -26,7 +26,7 @@ test(
 # tests that do. `shadow_falloff` is dwl's scenario of the same name, with the
 # same steps and the same numbers.
 python3 = find_program('python3', native: true)
-foreach scenario : ['focus', 'shadow_falloff']
+foreach scenario : ['focus', 'shadow_falloff', 'damage_on_move']
 	test(
 		scenario,
 		python3,

@@ -199,6 +199,41 @@ def check_pixel(image, x, y, label, want=None, low=None, high=None):
         raise ScenarioError("%s: (%d, %d) is %s, above %s" % (label, x, y, got, high))
 
 
+def differing_pixels(a, b):
+    """How many pixels two captures of the same size disagree about."""
+    if (a["width"], a["height"]) != (b["width"], b["height"]):
+        raise ScenarioError("the captures are %dx%d and %dx%d, they cannot be"
+                            " compared" % (a["width"], a["height"],
+                                           b["width"], b["height"]))
+    pa, pb = a["pixels"], b["pixels"]
+    return sum(1 for i in range(0, len(pa), 3) if pa[i:i + 3] != pb[i:i + 3])
+
+
+def check_differs(a, b, label, minimum=1):
+    count = differing_pixels(a, b)
+    if count < minimum:
+        raise ScenarioError("%s: the captures are the same picture (%d pixels"
+                            " differ, expected at least %d)"
+                            % (label, count, minimum))
+    return count
+
+
+def check_equal(a, b, label):
+    """Exactly equal, not nearly: the same state reached another way has to give
+    the same pixels, and one byte of difference is the finding."""
+    count = differing_pixels(a, b)
+    if count != 0:
+        for i in range(0, len(a["pixels"]), 3):
+            if a["pixels"][i:i + 3] != b["pixels"][i:i + 3]:
+                offset = i // 3
+                x, y = offset % a["width"], offset // a["width"]
+                raise ScenarioError("%s: %d pixels differ, the first at (%d, %d):"
+                                    " %s against %s"
+                                    % (label, count, x, y,
+                                       tuple(a["pixels"][i:i + 3]),
+                                       tuple(b["pixels"][i:i + 3])))
+
+
 def run(name, main):
     """Entry point: the scenario prints one line, or one error and a status."""
     try:
