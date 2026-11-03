@@ -32,6 +32,7 @@
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_seat.h>
+#include <wlr/types/fx/clipped_region.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
 
@@ -84,10 +85,13 @@ struct client {
 	struct wlr_scene_tree *scene_tree;
 	struct wlr_scene_blur *blur;
 	struct wlr_scene_shadow *shadow;
-	// A frame around the window, and the only thing that says who has the
-	// focus. Four rects, not one behind the window: a window can be
-	// translucent, and a filled rect would show through it.
+	// The frame around the window, and the only thing that says who has the
+	// focus. One node when the window is rounded (a rect with its interior cut
+	// out), four when it is square: a clipped region without radii is not a
+	// hole the renderer knows (clipped_fregion_is_valid() wants corners), and a
+	// plate behind the window would show through a translucent one.
 	struct wlr_scene_rect *border[4];
+	int border_count;
 
 	bool mapped;
 	struct wl_listener map;
@@ -404,12 +408,13 @@ static void set_corner_radii(struct wlr_scene_buffer *buffer, int sx, int sy,
  * gone, not that they draw nothing: an invisible blur still sits in the render
  * list and still blocks direct scanout. */
 static void client_clear_border(struct client *client) {
-	for (size_t i = 0; i < sizeof(client->border) / sizeof(client->border[0]); i++) {
+	for (int i = 0; i < client->border_count; i++) {
 		if (client->border[i] != NULL) {
 			wlr_scene_node_destroy(&client->border[i]->node);
 			client->border[i] = NULL;
 		}
 	}
+	client->border_count = 0;
 }
 
 static void client_clear_effects(struct client *client) {
@@ -428,11 +433,9 @@ static void client_clear_effects(struct client *client) {
  * focused id every time it might have changed. */
 static void client_apply_focus(struct client *client) {
 	bool focused = client->id == client->wm->focused;
-	for (size_t i = 0; i < sizeof(client->border) / sizeof(client->border[0]); i++) {
-		if (client->border[i] != NULL) {
-			wlr_scene_rect_set_color(client->border[i],
-				focused ? BORDER_FOCUSED : BORDER_UNFOCUSED);
-		}
+	for (int i = 0; i < client->border_count; i++) {
+		wlr_scene_rect_set_color(client->border[i],
+			focused ? BORDER_FOCUSED : BORDER_UNFOCUSED);
 	}
 	if (focused) {
 		// Stacking follows the focus, as in any WM: the window you are working
@@ -485,24 +488,46 @@ static void client_apply_effects(struct client *client) {
 		client->blur = wlr_scene_blur_create(client->group, width, height);
 	}
 
-	// The frame, as four strips outside the window: top, bottom, left, right.
 	// Above the blur (a frame that is part of the backdrop makes no sense) and
 	// below the window, which is raised last.
 	const float *border_color = client->id == wm->focused ? BORDER_FOCUSED
 		: BORDER_UNFOCUSED;
-	const int strips[4][4] = {
-		// x, y, width, height, relative to the window
-		{-BORDER_WIDTH, -BORDER_WIDTH, width + 2 * BORDER_WIDTH, BORDER_WIDTH},
-		{-BORDER_WIDTH, height, width + 2 * BORDER_WIDTH, BORDER_WIDTH},
-		{-BORDER_WIDTH, 0, BORDER_WIDTH, height},
-		{width, 0, BORDER_WIDTH, height},
-	};
-	for (size_t i = 0; i < sizeof(strips) / sizeof(strips[0]); i++) {
-		client->border[i] = wlr_scene_rect_create(client->group, strips[i][2],
-			strips[i][3], border_color);
-		if (client->border[i] != NULL) {
-			wlr_scene_node_set_position(&client->border[i]->node, strips[i][0],
-				strips[i][1]);
+	int radius = wm->corner_radius > 0 ? wm->corner_radius : 0;
+	if (radius > 0) {
+		// One rect the size of the window and its border, with the window's own
+		// rounded rect cut out of it: the interior is a hole, not a plate, so a
+		// translucent window does not show the border through itself. The outer
+		// radius is the inner one plus the border width, so the ring keeps the
+		// same width all the way round, corners included. dwl draws its rounded
+		// border the same way (dwl/patches.c, update_client_decorations()).
+		struct wlr_scene_rect *ring = wlr_scene_rect_create(client->group,
+			width + 2 * BORDER_WIDTH, height + 2 * BORDER_WIDTH, border_color);
+		if (ring != NULL) {
+			wlr_scene_node_set_position(&ring->node, -BORDER_WIDTH,
+				-BORDER_WIDTH);
+			wlr_scene_rect_set_corner_radius(ring, radius + BORDER_WIDTH);
+			wlr_scene_rect_set_clipped_region(ring, (struct clipped_region) {
+				.area = { BORDER_WIDTH, BORDER_WIDTH, width, height },
+				.corners = corner_radii_all(radius),
+			});
+			client->border[client->border_count++] = ring;
+		}
+	} else {
+		const int strips[4][4] = {
+			// x, y, width, height, relative to the window
+			{-BORDER_WIDTH, -BORDER_WIDTH, width + 2 * BORDER_WIDTH, BORDER_WIDTH},
+			{-BORDER_WIDTH, height, width + 2 * BORDER_WIDTH, BORDER_WIDTH},
+			{-BORDER_WIDTH, 0, BORDER_WIDTH, height},
+			{width, 0, BORDER_WIDTH, height},
+		};
+		for (size_t i = 0; i < sizeof(strips) / sizeof(strips[0]); i++) {
+			struct wlr_scene_rect *strip = wlr_scene_rect_create(client->group,
+				strips[i][2], strips[i][3], border_color);
+			if (strip == NULL) {
+				continue;
+			}
+			wlr_scene_node_set_position(&strip->node, strips[i][0], strips[i][1]);
+			client->border[client->border_count++] = strip;
 		}
 	}
 
