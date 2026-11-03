@@ -21,3 +21,17 @@ test(
 	suite: 'gpu',
 )
 
+# The first real scenario: two outputs, two windows, and a decoration that has
+# to be in the right place in the pixels
+python3 = find_program('python3', native: true)
+test(
+	'focus',
+	python3,
+	args: [
+		files('focus.py'),
+		fx_test_exe.full_path(),
+		test_toplevel.full_path(),
+	],
+	suite: 'gpu',
+)
+

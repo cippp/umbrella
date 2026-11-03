@@ -41,6 +41,15 @@
 #define DEFAULT_HEIGHT 720
 #define DEFAULT_CONTROL "/tmp/fx-test-control.sock"
 
+// Focus is the only decoration this WM has, and it has to be visible in a
+// capture: the border of the focused window is blue, every other is grey.
+// The shadow is drawn on top of a solid green background, because a shadow on
+// black is invisible and "drew nothing" would look like "drew black".
+#define BORDER_WIDTH 4
+static const float BORDER_FOCUSED[4] = {0.0f, 0.33f, 0.47f, 1.0f};   // #005577
+static const float BORDER_UNFOCUSED[4] = {0.27f, 0.27f, 0.27f, 1.0f}; // #444444
+static const float BACKGROUND[4] = {0.0f, 1.0f, 0.0f, 1.0f};           // #00ff00
+
 struct wm;
 
 struct output {
@@ -68,7 +77,10 @@ struct client {
 	struct wlr_scene_tree *scene_tree;
 	struct wlr_scene_blur *blur;
 	struct wlr_scene_shadow *shadow;
+	// Behind the window, and the only thing that says who has the focus
+	struct wlr_scene_rect *border;
 
+	bool mapped;
 	struct wl_listener map;
 	struct wl_listener destroy;
 	// Until the first commit the xdg surface is not initialized, and it cannot be
@@ -98,10 +110,15 @@ struct wm {
 	bool new_toplevel_added;
 	struct wl_list clients;
 	int next_client_id;
+	// The client id that has the focus, 0 for none
+	int focused;
 
 	// One spawn in flight at a time: its reply is sent when its window arrives
 	bool spawn_pending;
 	pid_t spawn_pgid;
+
+	// "wait_mapped": the id a command is waiting for, 0 for none
+	int map_wait;
 
 	// "settle" is answered at the next committed frame, not when it arrives
 	bool settle_pending;
@@ -331,6 +348,18 @@ static void add_output(struct wm *wm, struct wlr_output *wlr_output) {
 	wlr_scene_output_layout_add_output(wm->scene_layout, layout_output,
 		output->scene_output);
 
+	// A solid background under everything, at the output's place in the layout:
+	// a capture of a bare scene would otherwise be black, and a shadow (black,
+	// 50%) on black cannot be measured.
+	struct wlr_box box;
+	wlr_output_layout_get_box(wm->output_layout, wlr_output, &box);
+	struct wlr_scene_rect *background = wlr_scene_rect_create(&wm->scene->tree,
+		box.width, box.height, BACKGROUND);
+	if (background != NULL) {
+		wlr_scene_node_set_position(&background->node, box.x, box.y);
+		wlr_scene_node_lower_to_bottom(&background->node);
+	}
+
 	// A headless output starts disabled, and a disabled output never asks for a
 	// frame: enabling it is what makes the scene render at all.
 	struct wlr_output_state state;
@@ -366,6 +395,10 @@ static void set_corner_radii(struct wlr_scene_buffer *buffer, int sx, int sy,
  * gone, not that they draw nothing: an invisible blur still sits in the render
  * list and still blocks direct scanout. */
 static void client_clear_effects(struct client *client) {
+	if (client->border != NULL) {
+		wlr_scene_node_destroy(&client->border->node);
+		client->border = NULL;
+	}
 	if (client->blur != NULL) {
 		wlr_scene_node_destroy(&client->blur->node);
 		client->blur = NULL;
@@ -376,10 +409,33 @@ static void client_clear_effects(struct client *client) {
 	}
 }
 
+/* The border is the only feedback the focus has, so it is redrawn from the
+ * focused id every time it might have changed. */
+static void client_apply_focus(struct client *client) {
+	bool focused = client->id == client->wm->focused;
+	if (client->border != NULL) {
+		wlr_scene_rect_set_color(client->border,
+			focused ? BORDER_FOCUSED : BORDER_UNFOCUSED);
+	}
+	if (focused) {
+		// Stacking follows the focus, as in any WM: the window you are working
+		// in is not covered by the one you are not
+		wlr_scene_node_raise_to_top(&client->group->node);
+	}
+}
+
+static void wm_set_focus(struct wm *wm, int id) {
+	wm->focused = id;
+	struct client *client;
+	wl_list_for_each(client, &wm->clients, link) {
+		client_apply_focus(client);
+	}
+}
+
 /* Applies the effects the scenario asked for to one window, in rendering order:
- * shadow, then the blur of the backdrop, then the window itself. The group's
- * children are re-created in that order every time, because the scene renders
- * them in insertion order. */
+ * shadow, then the blur of the backdrop, then the border, then the window
+ * itself. The group's children are re-created in that order every time, because
+ * the scene renders them in insertion order. */
 static void client_apply_effects(struct client *client) {
 	struct wm *wm = client->wm;
 	struct wlr_surface *surface = client->toplevel->base->surface;
@@ -407,6 +463,16 @@ static void client_apply_effects(struct client *client) {
 		client->blur = wlr_scene_blur_create(client->group, width, height);
 	}
 
+	// Above the blur (a frame that is part of the backdrop makes no sense) and
+	// below the window, which is raised last
+	client->border = wlr_scene_rect_create(client->group,
+		width + 2 * BORDER_WIDTH, height + 2 * BORDER_WIDTH,
+		client->id == wm->focused ? BORDER_FOCUSED : BORDER_UNFOCUSED);
+	if (client->border != NULL) {
+		wlr_scene_node_set_position(&client->border->node, -BORDER_WIDTH,
+			-BORDER_WIDTH);
+	}
+
 	wlr_scene_node_for_each_buffer(&client->scene_tree->node, set_corner_radii,
 		&wm->corner_radius);
 
@@ -420,7 +486,16 @@ static void handle_client_map(struct wl_listener *listener, void *data) {
 	wlr_log(WLR_DEBUG, "fx-test: client %d mapped (%dx%d)", client->id,
 		client->toplevel->base->surface->current.width,
 		client->toplevel->base->surface->current.height);
+	client->mapped = true;
 	client_apply_effects(client);
+	// A new window takes the focus, and a scenario says otherwise with `focus`
+	wm_set_focus(client->wm, client->id);
+
+	if (client->wm->map_wait == client->id) {
+		client->wm->map_wait = 0;
+		control_reply_ok(client->wm->control, "wait_mapped");
+		control_reply_send(client->wm->control);
+	}
 }
 
 /* A client does not map until it has been configured. The toplevel exists before
@@ -452,6 +527,14 @@ static void handle_client_destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&client->map.link);
 	wl_list_remove(&client->destroy.link);
 	wl_list_remove(&client->link);
+	if (client->wm->map_wait == client->id) {
+		// The window it was waiting for is gone; the command can only be told
+		client->wm->map_wait = 0;
+	}
+	if (client->wm->focused == client->id) {
+		// Nothing has the focus until something else asks for it
+		wm_set_focus(client->wm, 0);
+	}
 	free(client);
 }
 
@@ -619,6 +702,86 @@ static void cmd_move(struct control *control, int argc, char **argv, void *data)
 	control_reply_ok(control, argv[0]);
 }
 
+/* Answers when the client has actually mapped, not when it exists: spawn_client
+ * returns on the toplevel, and a window only has pixels after its first buffer.
+ * A scenario that captures straight after spawn_client would otherwise capture
+ * an empty output and pass for the wrong reason. */
+static void cmd_wait_mapped(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 2) {
+		control_reply_err(control, argv[0], "usage: wait_mapped <id>");
+		return;
+	}
+	struct client *client = find_client(wm, atoi(argv[1]));
+	if (client == NULL) {
+		control_reply_err(control, argv[0], "no client %s", argv[1]);
+		return;
+	}
+	if (client->mapped) {
+		control_reply_ok(control, argv[0]);
+		return;
+	}
+	if (wm->map_wait != 0) {
+		control_reply_err(control, argv[0], "another window is already waited for");
+		return;
+	}
+
+	wm->map_wait = client->id;
+	// Answered at the map, by handle_client_map()
+}
+
+/* Gives the focus to a client: its border turns blue, it goes to the top of the
+ * stack, and every other border turns grey. 0 drops the focus entirely. */
+static void cmd_focus(struct control *control, int argc, char **argv, void *data) {
+	struct wm *wm = data;
+
+	if (argc != 2) {
+		control_reply_err(control, argv[0], "usage: focus <id>");
+		return;
+	}
+	int id = atoi(argv[1]);
+	if (id != 0 && find_client(wm, id) == NULL) {
+		control_reply_err(control, argv[0], "no client %s", argv[1]);
+		return;
+	}
+
+	wm_set_focus(wm, id);
+	control_reply_ok(control, argv[0]);
+}
+
+/* Another headless output, placed by the layout next to the ones there already.
+ * Each one has its own scene output, its own damage and its own commit, so a
+ * scenario can capture them apart from each other. */
+static void cmd_add_output(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 3) {
+		control_reply_err(control, argv[0], "usage: add_output <width> <height>");
+		return;
+	}
+	int width = atoi(argv[1]);
+	int height = atoi(argv[2]);
+	if (width <= 0 || height <= 0) {
+		control_reply_err(control, argv[0], "the size must be positive");
+		return;
+	}
+
+	// Only the headless backend can add an output while it is running, and that
+	// is the only backend this compositor ever creates
+	struct wlr_output *output = wlr_headless_add_output(wm->backend, width,
+		height);
+	if (output == NULL) {
+		control_reply_err(control, argv[0], "the backend refused the output");
+		return;
+	}
+
+	control_reply(control, "output %s\n", output->name);
+	control_reply_ok(control, argv[0]);
+}
+
 /*
  * dump_framebuffer <output|-> <path>   (also reachable as `dump`)
  *
@@ -689,10 +852,12 @@ static void cmd_set_effects(struct control *control, int argc, char **argv,
 	struct wm *wm = data;
 
 	if (argc == 1) {
-		control_reply_ok(control, argv[0]);
+		// The values go before the OK: a reply is read up to its OK or ERR line,
+		// so the sentinel has to be last
 		control_reply(control, "blur %d %d\nshadow %g\nradius %d\n",
 			wm->blur_passes, wm->blur_radius, (double)wm->shadow_sigma,
 			wm->corner_radius);
+		control_reply_ok(control, argv[0]);
 		return;
 	}
 
@@ -735,12 +900,12 @@ static void cmd_outputs(struct control *control, int argc, char **argv, void *da
 	struct wm *wm = data;
 	struct output *output;
 
-	control_reply_ok(control, argv[0]);
 	wl_list_for_each(output, &wm->outputs, link) {
 		control_reply(control, "output %s %dx%d %s\n", output->wlr_output->name,
 			output->wlr_output->width, output->wlr_output->height,
 			output->wlr_output->enabled ? "enabled" : "disabled");
 	}
+	control_reply_ok(control, argv[0]);
 }
 
 static void cmd_quit(struct control *control, int argc, char **argv, void *data) {
@@ -852,6 +1017,9 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "spawn_client", cmd_spawn_client, &wm);
 	control_add_command(wm.control, "settle", cmd_settle, &wm);
 	control_add_command(wm.control, "move", cmd_move, &wm);
+	control_add_command(wm.control, "focus", cmd_focus, &wm);
+	control_add_command(wm.control, "wait_mapped", cmd_wait_mapped, &wm);
+	control_add_command(wm.control, "add_output", cmd_add_output, &wm);
 	control_add_command(wm.control, "set_effects", cmd_set_effects, &wm);
 	// The harness and the old scenarios say dump_framebuffer; a scenario written
 	// for this project should not have to

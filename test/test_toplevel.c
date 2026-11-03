@@ -1,30 +1,47 @@
 /*
  * The smallest client a scenario needs: a wl_surface with an xdg_toplevel, and
- * a loop that stays connected. It draws nothing, because what the effects are
- * tested on is a real client's surface and its geometry, not its content.
+ * a loop that stays connected. It draws one flat rectangle, because a scenario
+ * compares pixels and needs to know what the window looked like: the effects
+ * are still tested on a real client's surface, only now the content is
+ * something the test chose.
+ *
+ *   test-toplevel [--size WxH] [--color RRGGBB]
  *
  * It exits on its own when the compositor goes away, so a scenario can kill the
  * compositor and be sure nothing is left behind.
  */
+#include <fcntl.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <wayland-client-core.h>
 #include <wayland-client-protocol.h>
 
 #include "xdg-shell-client-protocol.h"
 
+#define DEFAULT_WIDTH 200
+#define DEFAULT_HEIGHT 150
+#define DEFAULT_COLOR 0xffffff
+
 struct client {
 	struct wl_display *display;
 	struct wl_registry *registry;
 	struct wl_compositor *compositor;
+	struct wl_shm *shm;
 	struct xdg_wm_base *wm_base;
 	struct wl_surface *surface;
 	struct xdg_surface *xdg_surface;
 	struct xdg_toplevel *toplevel;
 	bool configured;
+
+	int width;
+	int height;
+	uint32_t color;
 };
 
 static void handle_ping(void *data, struct xdg_wm_base *wm_base, uint32_t serial) {
@@ -48,6 +65,12 @@ static const struct xdg_surface_listener xdg_surface_listener = {
 
 static void handle_toplevel_configure(void *data, struct xdg_toplevel *toplevel,
 		int32_t width, int32_t height, struct wl_array *states) {
+	struct client *client = data;
+	// 0 means "you choose", which this client does
+	if (width > 0 && height > 0) {
+		client->width = width;
+		client->height = height;
+	}
 }
 
 static void handle_toplevel_close(void *data, struct xdg_toplevel *toplevel) {
@@ -68,12 +91,66 @@ static const struct xdg_toplevel_listener toplevel_listener = {
 	.wm_capabilities = handle_toplevel_wm_capabilities,
 };
 
+/* A shared memory file that only this process and the compositor can reach: it
+ * is unlinked immediately, so a crash leaves nothing behind. */
+static int create_shm_file(size_t size) {
+	char name[64];
+	int fd;
+
+	snprintf(name, sizeof(name), "/test-toplevel-%d", getpid());
+	fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+	if (fd < 0) {
+		return -1;
+	}
+	shm_unlink(name);
+	if (ftruncate(fd, (off_t)size) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static bool draw(struct client *client) {
+	int stride = client->width * 4;
+	size_t size = (size_t)stride * (size_t)client->height;
+
+	int fd = create_shm_file(size);
+	if (fd < 0) {
+		return false;
+	}
+	uint32_t *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (data == MAP_FAILED) {
+		close(fd);
+		return false;
+	}
+	for (size_t i = 0; i < size / sizeof(*data); i++) {
+		data[i] = client->color;
+	}
+	munmap(data, size);
+
+	struct wl_shm_pool *pool = wl_shm_create_pool(client->shm, fd, (int32_t)size);
+	struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, client->width,
+		client->height, stride, WL_SHM_FORMAT_XRGB8888);
+	wl_shm_pool_destroy(pool);
+	// The buffer holds the file open; the fd itself is not needed any more
+	close(fd);
+
+	wl_surface_attach(client->surface, buffer, 0, 0);
+	wl_surface_damage_buffer(client->surface, 0, 0, client->width, client->height);
+	wl_surface_commit(client->surface);
+	// The buffer lives as long as the process: the compositor may still be
+	// holding it, and releasing it early would be a protocol error
+	return true;
+}
+
 static void handle_global(void *data, struct wl_registry *registry, uint32_t name,
 		const char *interface, uint32_t version) {
 	struct client *client = data;
 	if (strcmp(interface, wl_compositor_interface.name) == 0) {
 		client->compositor = wl_registry_bind(registry, name,
 			&wl_compositor_interface, version < 4 ? version : 4);
+	} else if (strcmp(interface, wl_shm_interface.name) == 0) {
+		client->shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
 	} else if (strcmp(interface, xdg_wm_base_interface.name) == 0) {
 		client->wm_base = wl_registry_bind(registry, name,
 			&xdg_wm_base_interface, 1);
@@ -90,8 +167,58 @@ static const struct wl_registry_listener registry_listener = {
 	.global_remove = handle_global_remove,
 };
 
-int main(void) {
-	struct client client = {0};
+static bool parse_size(const char *value, int *width, int *height) {
+	char *end = NULL;
+	long w = strtol(value, &end, 10);
+	if (end == value || (*end != 'x' && *end != 'X')) {
+		return false;
+	}
+	char *start = end + 1;
+	long h = strtol(start, &end, 10);
+	if (end == start || *end != '\0' || w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+		return false;
+	}
+	*width = (int)w;
+	*height = (int)h;
+	return true;
+}
+
+static bool parse_color(const char *value, uint32_t *color) {
+	if (strlen(value) != 6) {
+		return false;
+	}
+	char *end = NULL;
+	unsigned long parsed = strtoul(value, &end, 16);
+	if (end == value || *end != '\0' || parsed > 0xffffff) {
+		return false;
+	}
+	*color = (uint32_t)parsed;
+	return true;
+}
+
+int main(int argc, char **argv) {
+	struct client client = {
+		.width = DEFAULT_WIDTH,
+		.height = DEFAULT_HEIGHT,
+		.color = DEFAULT_COLOR,
+	};
+
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) {
+			if (!parse_size(argv[++i], &client.width, &client.height)) {
+				fprintf(stderr, "test-toplevel: --size wants WxH\n");
+				return 1;
+			}
+		} else if (strcmp(argv[i], "--color") == 0 && i + 1 < argc) {
+			if (!parse_color(argv[++i], &client.color)) {
+				fprintf(stderr, "test-toplevel: --color wants RRGGBB\n");
+				return 1;
+			}
+		} else {
+			fprintf(stderr, "usage: %s [--size WxH] [--color RRGGBB]\n", argv[0]);
+			return 1;
+		}
+	}
 
 	client.display = wl_display_connect(NULL);
 	if (client.display == NULL) {
@@ -103,8 +230,8 @@ int main(void) {
 	wl_registry_add_listener(client.registry, &registry_listener, &client);
 	wl_display_roundtrip(client.display);
 
-	if (client.compositor == NULL || client.wm_base == NULL) {
-		fprintf(stderr, "test-toplevel: no wl_compositor or xdg_wm_base\n");
+	if (client.compositor == NULL || client.wm_base == NULL || client.shm == NULL) {
+		fprintf(stderr, "test-toplevel: no wl_compositor, wl_shm or xdg_wm_base\n");
 		return 1;
 	}
 
@@ -115,6 +242,7 @@ int main(void) {
 	client.toplevel = xdg_surface_get_toplevel(client.xdg_surface);
 	xdg_toplevel_add_listener(client.toplevel, &toplevel_listener, &client);
 	xdg_toplevel_set_title(client.toplevel, "test window");
+	xdg_toplevel_set_app_id(client.toplevel, "fx-test-toplevel");
 
 	wl_surface_commit(client.surface);
 
@@ -126,10 +254,13 @@ int main(void) {
 			return 1;
 		}
 	}
-	wl_surface_commit(client.surface);
+	if (!draw(&client)) {
+		fprintf(stderr, "test-toplevel: cannot create the buffer\n");
+		return 1;
+	}
 	wl_display_flush(client.display);
 
-	printf("test-toplevel: mapped\n");
+	printf("test-toplevel: mapped %dx%d\n", client.width, client.height);
 	fflush(stdout);
 
 	// Stay connected: a scenario needs a mapped window, not a client that quits
