@@ -21,17 +21,21 @@ test(
 	suite: 'gpu',
 )
 
-# The first real scenario: two outputs, two windows, and a decoration that has
-# to be in the right place in the pixels
+# The scenarios: they drive the compositor through the channel and assert on the
+# captures, so they need a renderer and are in the gpu suite like the wlroots
+# tests that do. `shadow_falloff` is dwl's scenario of the same name, with the
+# same steps and the same numbers.
 python3 = find_program('python3', native: true)
-test(
-	'focus',
-	python3,
-	args: [
-		files('focus.py'),
-		fx_test_exe.full_path(),
-		test_toplevel.full_path(),
-	],
-	suite: 'gpu',
-)
+foreach scenario : ['focus', 'shadow_falloff']
+	test(
+		scenario,
+		python3,
+		args: [
+			files(scenario + '.py'),
+			fx_test_exe.full_path(),
+			test_toplevel.full_path(),
+		],
+		suite: 'gpu',
+	)
+endforeach
 

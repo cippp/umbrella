@@ -49,6 +49,13 @@
 static const float BORDER_FOCUSED[4] = {0.0f, 0.33f, 0.47f, 1.0f};   // #005577
 static const float BORDER_UNFOCUSED[4] = {0.27f, 0.27f, 0.27f, 1.0f}; // #444444
 static const float BACKGROUND[4] = {0.0f, 1.0f, 0.0f, 1.0f};           // #00ff00
+// Blue, like dwl's test configuration, for the same reason it is blue there: a
+// black shadow on a green background cannot be told from the green channel, and
+// a scenario written for one compositor can then run on the other.
+// Blue, like dwl's test configuration, for the reason it is blue there: over a
+// green background only the blue channel says where the shadow is, and a
+// scenario written for one compositor can then assert its numbers on the other.
+static const float SHADOW_COLOR[4] = {0.0f, 0.0f, 1.0f, 1.0f};
 
 struct wm;
 
@@ -448,14 +455,19 @@ static void client_apply_effects(struct client *client) {
 	}
 
 	if (wm->shadow_sigma > 0.0f) {
-		int grow = (int)(wm->shadow_sigma * 2.0f);
+		// The node is the window grown by one sigma on each side and moved in by
+		// one: the blur ramps down inside that ring, so the shadow is strongest
+		// at the window and gone at the node's edge. dwl places its shadow the
+		// same way, which is what lets one scenario's numbers mean something on
+		// both.
+		int sigma = (int)(wm->shadow_sigma + 0.5f);
 		client->shadow = wlr_scene_shadow_create(&wm->scene->tree,
-			width + grow, height + grow, wm->corner_radius, wm->shadow_sigma,
-			(const float[4]) {0.0f, 0.0f, 0.0f, 0.5f});
+			width + 2 * sigma, height + 2 * sigma, wm->corner_radius,
+			wm->shadow_sigma, SHADOW_COLOR);
 		if (client->shadow != NULL) {
 			// It belongs to the window's group, behind everything else in it
 			wlr_scene_node_reparent(&client->shadow->node, client->group);
-			wlr_scene_node_set_position(&client->shadow->node, -grow / 2, -grow / 2);
+			wlr_scene_node_set_position(&client->shadow->node, -sigma, -sigma);
 		}
 	}
 
