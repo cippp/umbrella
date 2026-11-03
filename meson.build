@@ -5,7 +5,9 @@ project(
 	license: 'MIT',
 	meson_version: '>=1.0.0',
 	default_options: [
-		'c_std=c17',
+		# c23, like wlroots: its logging macros use __VA_OPT__, and with an
+		# older standard a wlr_log() call without arguments is a pedantic error
+		'c_std=c23',
 		'warning_level=3',
 		'werror=true',
 	],
@@ -27,4 +29,11 @@ add_project_arguments(
 # it in: it only needs wayland-server, and the test talks to it over its socket
 # (docs/plan-fx-test.md F2).
 subdir('lib/control')
+
+fx_test_exe = executable(
+	'fx-test',
+	'main.c',
+	dependencies: control_dep,
+)
+
 subdir('test')
