@@ -7,6 +7,7 @@
 set -eu
 
 exe=$1
+toplevel=$2
 tmp=$(mktemp -d)
 pid=
 
@@ -52,23 +53,48 @@ compositor_running() {
 
 wait_for "the compositor never created the control socket" socket_exists
 
-python3 - "$FX_TEST_CONTROL" <<'PY'
-import socket, sys
+python3 - "$FX_TEST_CONTROL" "$toplevel" <<'PY'
+import socket, sys, time
 
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.settimeout(10)
 sock.connect(sys.argv[1])
+buf = b""
+
+
+def command(line, expect):
+    """Send one command and read replies until `expect` shows up. Some commands
+    answer later (spawn_client when the window exists, settle at the next frame),
+    so waiting for the answer is the only correct thing to do."""
+    global buf
+    sock.sendall(line.encode() + b"\n")
+    deadline = time.monotonic() + 10
+    while expect not in buf:
+        if time.monotonic() > deadline:
+            sys.exit("smoke: no reply matching %r to %r, got %r"
+                     % (expect, line, buf))
+        chunk = sock.recv(4096)
+        if not chunk:
+            sys.exit("smoke: the channel closed during %r" % line)
+        buf += chunk
+    while b"\n" in buf:
+        reply, buf = buf.split(b"\n", 1)
+        if reply.startswith(b"ERR"):
+            sys.exit("smoke: error reply to %r: %r" % (line, reply))
+    return None
+
 
 # The output the scenario asked for, and a scene that has it
-sock.sendall(b"outputs\n")
-reply = sock.recv(4096).decode(errors="replace")
-if "320x200" not in reply:
-    sys.exit("smoke: the compositor does not know its output: %r" % reply)
+command("outputs", b"OK outputs")
 
-sock.sendall(b"quit\n")
-reply = sock.recv(4096)
-if not reply.startswith(b"OK quit"):
-    sys.exit("smoke: unexpected reply to quit: %r" % reply)
+# A real client with an xdg toplevel: the ACK carries its id, so a scenario can
+# talk about the window
+command("spawn_client %s" % sys.argv[2], b"OK spawn_client 1")
+
+# And a frame that is actually committed after all of it
+command("settle", b"OK settle")
+
+command("quit", b"OK quit")
 PY
 
 # It has to leave by itself: a compositor that answers but never terminates

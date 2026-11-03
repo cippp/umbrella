@@ -61,4 +61,13 @@ void control_reply_ok(struct control *control, const char *command);
 void control_reply_err(struct control *control, const char *command,
 	const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 
+/**
+ * Sends the reply built so far, outside the handling of a line.
+ *
+ * A command is not always answerable when it arrives: "settle" is answered at
+ * the next frame commit, whose handler runs later on the same loop. The command
+ * stores whatever it needs and calls this when the answer is ready.
+ */
+void control_reply_send(struct control *control);
+
 #endif

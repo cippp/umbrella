@@ -135,7 +135,12 @@ static void handle_line(struct control *control, char *line) {
 	command->run(control, argc, argv, command->data);
 }
 
-static void flush_reply(struct control *control) {
+void control_reply_send(struct control *control) {
+	if (control->client_fd < 0 || control->reply_len == 0) {
+		control->reply_len = 0;
+		return;
+	}
+
 	size_t off = 0;
 	while (off < control->reply_len) {
 		ssize_t w = write(control->client_fd, control->reply + off,
@@ -156,7 +161,7 @@ static void handle_lines(struct control *control) {
 		*nl = '\0';
 		control->reply_len = 0;
 		handle_line(control, start);
-		flush_reply(control);
+		control_reply_send(control);
 		start = nl + 1;
 	}
 

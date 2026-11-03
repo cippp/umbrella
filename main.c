@@ -14,10 +14,12 @@
  * The control channel is one line here: everything else about it belongs to the
  * channel library or to the commands registered on it.
  */
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -29,6 +31,7 @@
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
 
 #include "control.h"
@@ -45,9 +48,24 @@ struct output {
 	struct wlr_scene_output *scene_output;
 
 	struct wl_listener frame;
+	struct wl_listener commit;
 	struct wl_listener destroy;
 
 	struct wl_list link; // wm.outputs
+};
+
+/* A mapped toplevel, with the id the control channel gives it: a scenario moves,
+ * focuses and kills windows by that id, never by the order they happened to
+ * connect in. */
+struct client {
+	struct wm *wm;
+	int id;
+	struct wlr_xdg_toplevel *toplevel;
+	struct wlr_scene_tree *scene_tree;
+
+	struct wl_listener destroy;
+
+	struct wl_list link; // wm.clients
 };
 
 struct wm {
@@ -64,6 +82,19 @@ struct wm {
 	struct wl_listener new_output;
 	bool new_output_added;
 	struct wl_list outputs;
+
+	struct wl_listener new_toplevel;
+	bool new_toplevel_added;
+	struct wl_list clients;
+	int next_client_id;
+
+	// One spawn in flight at a time: its reply is sent when its window arrives
+	bool spawn_pending;
+	pid_t spawn_pgid;
+
+	// "settle" is answered at the next committed frame, not when it arrives
+	bool settle_pending;
+	struct wlr_output *settle_output;
 };
 
 /* Destroys whatever exists, in the order wlroots wants: no listener may be left
@@ -71,6 +102,9 @@ struct wm {
 static void wm_fini(struct wm *wm) {
 	if (wm->new_output_added) {
 		wl_list_remove(&wm->new_output.link);
+	}
+	if (wm->new_toplevel_added) {
+		wl_list_remove(&wm->new_toplevel.link);
 	}
 	control_destroy(wm->control);
 	if (wm->backend != NULL) {
@@ -114,9 +148,34 @@ static void handle_output_frame(struct wl_listener *listener, void *data) {
 	wlr_scene_output_send_frame_done(output->scene_output, &now);
 }
 
+/* The answer to "settle": the frame it was waiting for has been committed, so
+ * everything the harness did before it is on screen. */
+static void handle_output_commit(struct wl_listener *listener, void *data) {
+	struct output *output = wl_container_of(listener, output, commit);
+	struct wm *wm = output->wm;
+	struct wlr_output_event_commit *event = data;
+
+	if (!wm->settle_pending || output->wlr_output != wm->settle_output) {
+		return;
+	}
+	if (event->state == NULL ||
+			!(event->state->committed & WLR_OUTPUT_STATE_BUFFER)) {
+		return;
+	}
+
+	wm->settle_pending = false;
+	control_reply_ok(wm->control, "settle");
+	control_reply_send(wm->control);
+}
+
 static void handle_output_destroy(struct wl_listener *listener, void *data) {
 	struct output *output = wl_container_of(listener, output, destroy);
+	if (output->wm->settle_output == output->wlr_output) {
+		output->wm->settle_pending = false;
+		output->wm->settle_output = NULL;
+	}
 	wl_list_remove(&output->frame.link);
+	wl_list_remove(&output->commit.link);
 	wl_list_remove(&output->destroy.link);
 	wl_list_remove(&output->link);
 	free(output);
@@ -146,8 +205,20 @@ static void add_output(struct wm *wm, struct wlr_output *wlr_output) {
 	wlr_scene_output_layout_add_output(wm->scene_layout, layout_output,
 		output->scene_output);
 
+	// A headless output starts disabled, and a disabled output never asks for a
+	// frame: enabling it is what makes the scene render at all.
+	struct wlr_output_state state;
+	wlr_output_state_init(&state);
+	wlr_output_state_set_enabled(&state, true);
+	if (!wlr_output_commit_state(wlr_output, &state)) {
+		wlr_log(WLR_ERROR, "fx-test: cannot enable the output");
+	}
+	wlr_output_state_finish(&state);
+
 	output->frame.notify = handle_output_frame;
 	wl_signal_add(&wlr_output->events.frame, &output->frame);
+	output->commit.notify = handle_output_commit;
+	wl_signal_add(&wlr_output->events.commit, &output->commit);
 	output->destroy.notify = handle_output_destroy;
 	wl_signal_add(&wlr_output->events.destroy, &output->destroy);
 
@@ -157,6 +228,135 @@ static void add_output(struct wm *wm, struct wlr_output *wlr_output) {
 static void handle_new_output(struct wl_listener *listener, void *data) {
 	struct wm *wm = wl_container_of(listener, wm, new_output);
 	add_output(wm, data);
+}
+
+static void handle_client_destroy(struct wl_listener *listener, void *data) {
+	struct client *client = wl_container_of(listener, client, destroy);
+	wl_list_remove(&client->destroy.link);
+	wl_list_remove(&client->link);
+	free(client);
+}
+
+/* A toplevel is a client from the moment it exists: it gets an id, a scene node
+ * and an entry in the list, and a pending spawn_client is answered with that id.
+ *
+ * The spawn is matched by process group, not by "the next window to arrive": a
+ * background client (a notification daemon, a portal) would otherwise take the
+ * ACK and every scenario after it would talk about the wrong window. */
+static void handle_new_toplevel(struct wl_listener *listener, void *data) {
+	struct wm *wm = wl_container_of(listener, wm, new_toplevel);
+	struct wlr_xdg_toplevel *toplevel = data;
+
+	struct client *client = calloc(1, sizeof(*client));
+	if (client == NULL) {
+		return;
+	}
+	client->wm = wm;
+	client->id = ++wm->next_client_id;
+	client->toplevel = toplevel;
+	client->scene_tree = wlr_scene_xdg_surface_create(&wm->scene->tree,
+		toplevel->base);
+	if (client->scene_tree == NULL) {
+		free(client);
+		return;
+	}
+
+	client->destroy.notify = handle_client_destroy;
+	wl_signal_add(&toplevel->events.destroy, &client->destroy);
+	wl_list_insert(&wm->clients, &client->link);
+
+	wlr_log(WLR_DEBUG, "fx-test: client %d", client->id);
+
+	if (!wm->spawn_pending) {
+		return;
+	}
+
+	pid_t pid = 0;
+	if (toplevel->base->surface->resource != NULL) {
+		wl_client_get_credentials(
+			wl_resource_get_client(toplevel->base->surface->resource), &pid, NULL,
+			NULL);
+	}
+	if (pid <= 0 || getpgid(pid) != wm->spawn_pgid) {
+		return;
+	}
+
+	wm->spawn_pending = false;
+	control_reply(wm->control, "OK spawn_client %d\n", client->id);
+	control_reply_send(wm->control);
+}
+
+/* Starts a program the way a scenario needs it: its own process group, so it can
+ * be killed as a tree, and Wayland backends pinned for the toolkits that would
+ * otherwise pick X11 underneath a test compositor. */
+static void cmd_spawn_client(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc < 2) {
+		control_reply_err(control, argv[0], "usage: spawn_client <command>");
+		return;
+	}
+
+	char command[4096] = {0};
+	size_t len = 0;
+	for (int i = 1; i < argc; i++) {
+		int n = snprintf(command + len, sizeof(command) - len, "%s%s",
+			i > 1 ? " " : "", argv[i]);
+		if (n < 0 || (size_t)n >= sizeof(command) - len) {
+			control_reply_err(control, argv[0], "command too long");
+			return;
+		}
+		len += (size_t)n;
+	}
+
+	pid_t pid = fork();
+	if (pid < 0) {
+		control_reply_err(control, argv[0], "fork failed");
+		return;
+	}
+	if (pid == 0) {
+		setsid();
+		setenv("GDK_BACKEND", "wayland", 1);
+		setenv("MOZ_ENABLE_WAYLAND", "1", 1);
+		execl("/bin/sh", "/bin/sh", "-c", command, NULL);
+		_exit(127);
+	}
+
+	wm->spawn_pending = true;
+	wm->spawn_pgid = pid;
+	// No reply here: the ACK is the id, and only the window knows it
+}
+
+/* Answers at the next committed frame: when the ACK arrives, everything the
+ * harness asked for before it is on screen. */
+static void cmd_settle(struct control *control, int argc, char **argv, void *data) {
+	struct wm *wm = data;
+
+	if (wm->settle_pending) {
+		control_reply_err(control, argv[0], "a settle is already pending");
+		return;
+	}
+	if (wl_list_empty(&wm->outputs)) {
+		control_reply_err(control, argv[0], "no output");
+		return;
+	}
+
+	struct output *output = wl_container_of(wm->outputs.next, output, link);
+
+	// Damage the whole output: a frame with nothing damaged is not committed at
+	// all, so "wait for the next commit" would never answer. The damage is also
+	// what the harness wants — when the ACK arrives, everything before it has
+	// been rendered.
+	pixman_region32_t whole;
+	pixman_region32_init_rect(&whole, 0, 0, output->wlr_output->width,
+		output->wlr_output->height);
+	wlr_scene_output_damage(output->scene_output, &whole);
+	pixman_region32_fini(&whole);
+
+	wm->settle_pending = true;
+	wm->settle_output = output->wlr_output;
+	wlr_output_schedule_frame(output->wlr_output);
 }
 
 /* What the compositor thinks its outputs are. A scenario needs the size, and a
@@ -194,6 +394,7 @@ int main(int argc, char **argv) {
 
 	struct wm wm = {0};
 	wl_list_init(&wm.outputs);
+	wl_list_init(&wm.clients);
 
 	wm.display = wl_display_create();
 	if (wm.display == NULL) {
@@ -243,6 +444,15 @@ int main(int argc, char **argv) {
 		goto error_allocator;
 	}
 
+	struct wlr_xdg_shell *xdg_shell = wlr_xdg_shell_create(wm.display, 6);
+	if (xdg_shell == NULL) {
+		wlr_log(WLR_ERROR, "fx-test: cannot create xdg-shell");
+		goto error_allocator;
+	}
+	wm.new_toplevel.notify = handle_new_toplevel;
+	wl_signal_add(&xdg_shell->events.new_toplevel, &wm.new_toplevel);
+	wm.new_toplevel_added = true;
+
 	wm.new_output.notify = handle_new_output;
 	wl_signal_add(&wm.backend->events.new_output, &wm.new_output);
 	wm.new_output_added = true;
@@ -260,6 +470,8 @@ int main(int argc, char **argv) {
 		goto error_allocator;
 	}
 	control_add_command(wm.control, "outputs", cmd_outputs, &wm);
+	control_add_command(wm.control, "spawn_client", cmd_spawn_client, &wm);
+	control_add_command(wm.control, "settle", cmd_settle, &wm);
 	control_add_command(wm.control, "quit", cmd_quit, &wm);
 
 	// The output is created after the listeners, so it goes through add_output()

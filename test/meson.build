@@ -13,7 +13,11 @@ sh = find_program('sh', native: true)
 test(
 	'smoke',
 	sh,
-	args: [files('smoke.sh'), fx_test_exe.full_path()],
+	args: [
+		files('smoke.sh'),
+		fx_test_exe.full_path(),
+		test_toplevel.full_path(),
+	],
 	suite: 'gpu',
 )
 
