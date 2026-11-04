@@ -68,11 +68,12 @@ def main():
         compositor.dump("-")
         before = compositor.dump("-")
 
-        # The client commits a buffer of another color; the wait is for the
-        # commit to have arrived, not for a frame, so that the frame the
-        # partial capture renders is the one with the change's own damage
-        compositor.ok("signal_client 1 USR1")
-        compositor.ok("wait_committed 1")
+        # The client commits a buffer of another color; `commit` makes the
+        # command answer at that commit, not at a frame, so that the frame the
+        # partial capture renders is the one with the change's own damage. The
+        # wait is armed before the signal is sent: arming it afterwards races
+        # with the commit the signal causes, which can arrive in between
+        compositor.ok("signal_client 1 USR1 commit")
 
         partial = compositor.dump_partial("-")
         # And a complete frame of the same state, to compare the partial one with

@@ -800,20 +800,30 @@ static struct client *find_client(struct wm *wm, int id) {
 }
 
 /*
- * signal_client <id> <USR1|USR2|HUP|TERM|number>
+ * signal_client <id> <USR1|USR2|HUP|TERM|number> [commit]
  *
  * The test client commits a buffer of another color on SIGUSR1: this is how a
  * scenario changes the content of a window without depending on time. The
  * signal goes to the process, not to its group, so a client that forked keeps
  * its own handler.
+ *
+ * `commit` makes the command answer at the client's next commit instead of
+ * immediately. A separate `wait_committed` is a race: the commit that the
+ * signal triggers can reach the compositor between the reply and the next
+ * command, and the wait would then be for a commit that has already happened.
  */
 static void cmd_signal_client(struct control *control, int argc, char **argv,
 		void *data) {
 	struct wm *wm = data;
 
-	if (argc != 3) {
+	if (argc != 3 && argc != 4) {
 		control_reply_err(control, argv[0],
-			"usage: %s <id> <USR1|USR2|HUP|TERM|number>", argv[0]);
+			"usage: %s <id> <USR1|USR2|HUP|TERM|number> [commit]", argv[0]);
+		return;
+	}
+	bool wait_commit = argc == 4 && strcmp(argv[3], "commit") == 0;
+	if (argc == 4 && !wait_commit) {
+		control_reply_err(control, argv[0], "unknown argument: %s", argv[3]);
 		return;
 	}
 	struct client *client = find_client(wm, atoi(argv[1]));
@@ -842,12 +852,25 @@ static void cmd_signal_client(struct control *control, int argc, char **argv,
 		control_reply_err(control, argv[0], "client %s has no pid", argv[1]);
 		return;
 	}
+	if (wait_commit) {
+		if (wm->commit_wait != 0) {
+			control_reply_err(control, argv[0],
+				"another commit is already waited for");
+			return;
+		}
+		// Armed before the signal, and answered by handle_client_commit()
+		wm->commit_wait = client->id;
+		wm->commit_wait_count = client->commit_count;
+	}
 	if (kill(client->pid, signo) != 0) {
+		wm->commit_wait = 0;
 		control_reply_err(control, argv[0], "%d: %s", client->pid,
 			strerror(errno));
 		return;
 	}
-	control_reply_ok(control, argv[0]);
+	if (!wait_commit) {
+		control_reply_ok(control, argv[0]);
+	}
 }
 
 /* Puts a window at a position, decorations included: they are children of the
