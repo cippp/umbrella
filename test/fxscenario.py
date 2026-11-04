@@ -253,6 +253,58 @@ def check_region_equals(a, b, rect, label, max_delta=0):
     return worst
 
 
+def region_metrics(a, b, rect):
+    """The three numbers dwl's harness compares between two captures, so a
+    ported scenario can use the same kind of limit: the mean absolute difference
+    per channel (0-255), the worst difference on any channel, and the fraction
+    of pixels that are off by more than 8 on some channel. The last one is what
+    a mean hides: a few badly wrong pixels are a finding, a whole region that is
+    1 LSB off is not."""
+    total = 0
+    channels = 0
+    worst = 0
+    off = 0
+    pixels = 0
+    for (_, _, here), (_, _, there) in zip(region_pixels(a, rect),
+                                           region_pixels(b, rect)):
+        deltas = [abs(p - q) for p, q in zip(here, there)]
+        total += sum(deltas)
+        channels += len(deltas)
+        pixels += 1
+        delta = max(deltas)
+        if delta > worst:
+            worst = delta
+        if delta > 8:
+            off += 1
+    return {
+        "mae": total / channels if channels else 0.0,
+        "max_delta": worst,
+        "frac_over_8": off / pixels if pixels else 0.0,
+    }
+
+
+def check_region_within(a, b, rect, label, mae=0.5, max_delta=12,
+                        frac_over_8=0.001):
+    """Two captures agree inside a rectangle within all three limits at once.
+
+    Exact equality is for a state the compositor reproduces byte for byte; an
+    effect that samples what it draws (a blur reads the pixels around it) lands
+    a few LSB away from a full render, and dwl's harness compares it exactly
+    this way. The limits have to be measured, not guessed: the comment at the
+    call site says what the numbers are with the code in place and what they
+    are with the behaviour removed."""
+    metrics = region_metrics(a, b, rect)
+    if (metrics["mae"] > mae or metrics["max_delta"] > max_delta
+            or metrics["frac_over_8"] > frac_over_8):
+        raise ScenarioError("%s: inside %s: MAE %.2f/%.2f, max_delta %d/%d, %.2f%%"
+                            "/%.2f%% of pixels off by >8"
+                            % (label, rect, metrics["mae"], mae,
+                               metrics["max_delta"], max_delta,
+                               100 * metrics["frac_over_8"],
+                               100 * frac_over_8))
+    return metrics
+
+
 def region_mean_difference(a, b, rect):
     """The mean absolute difference per channel inside a rectangle, 0-255."""
     total = 0

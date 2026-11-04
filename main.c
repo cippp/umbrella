@@ -480,9 +480,12 @@ static void wm_set_focus(struct wm *wm, int id) {
 }
 
 /* Applies the effects the scenario asked for to one window, in rendering order:
- * shadow, then the blur of the backdrop, then the border, then the window
+ * the blur of the backdrop, then the shadow, then the border, then the window
  * itself. The group's children are re-created in that order every time, because
- * the scene renders them in insertion order. */
+ * the scene renders them in insertion order — and the order is dwl's, where the
+ * blur is lowered below the shadow: the blur then samples the backdrop and not
+ * the shadow, which is what makes a capture of a blurred window mean the same
+ * thing in both compositors. */
 static void client_apply_effects(struct client *client) {
 	struct wm *wm = client->wm;
 	struct wlr_surface *surface = client->toplevel->base->surface;
@@ -516,6 +519,9 @@ static void client_apply_effects(struct client *client) {
 
 	if (wm->blur_passes > 0 && wm->blur_radius > 0) {
 		client->blur = wlr_scene_blur_create(client->group, width, height);
+		// Below the shadow, as in dwl: a blur that sampled the shadow would blur
+		// the window's own shadow into its backdrop
+		wlr_scene_node_lower_to_bottom(&client->blur->node);
 	}
 
 	// Above the blur (a frame that is part of the backdrop makes no sense) and
@@ -1192,9 +1198,13 @@ static void cmd_set_effects(struct control *control, int argc, char **argv,
 	}
 
 	// The scene's parameters drive every blur node, including the ones created
-	// later, so this is set once per change
+	// later, so this is set once per change. The post-processing parameters are
+	// the neutral ones (no noise, no gain, no contrast or saturation change) and
+	// not zeros: a brightness of 0 switches the post-processing pass on and
+	// multiplies the whole blur by it, which drew a black blur under every
+	// window for as long as this was passed as 0.
 	wlr_scene_set_blur_data(wm->scene, wm->blur_passes, wm->blur_radius, 0.0f,
-		0.0f, 1.0f, 1.0f);
+		1.0f, 1.0f, 1.0f);
 
 	struct client *client;
 	wl_list_for_each(client, &wm->clients, link) {

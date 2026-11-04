@@ -39,7 +39,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fxscenario as fx
-from fxscenario import check_region_differs, check_region_equals
+from fxscenario import check_region_differs, check_region_equals, check_region_within
 
 EXE = os.path.abspath(sys.argv[1])
 CLIENT = os.path.abspath(sys.argv[2])
@@ -92,7 +92,13 @@ def main():
     # Damage small enough: the compositor's own damage covered the whole window,
     # so the partial frame shows the new content everywhere inside it. A damage
     # that stopped at part of the box leaves the old buffer in the rest
-    check_region_equals(partial, complete, WINDOW,
+    #
+    # Not exact, and it cannot be while the blur is on: the blur samples the
+    # pixels around it, and in the partial frame the ones outside the damage are
+    # the previous composite rather than a fresh backdrop. Measured here: MAE
+    # 0.10, max_delta 10 (a pixel on the window's rounded edge), no pixel over 8.
+    # A window that did not refresh is 100 apart, which no limit here allows
+    check_region_within(partial, complete, WINDOW,
                         "the natural damage covered the window")
 
     # Damage large enough: nothing outside the window changed
