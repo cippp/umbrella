@@ -520,6 +520,16 @@ static void client_apply_effects(struct client *client) {
 			SHADOW_COLOR);
 		if (client->shadow != NULL) {
 			wlr_scene_shadow_set_corner_radii(client->shadow, wm->corner_radii);
+			// The window's own box is carved out of the node, as dwl carves it
+			// (patches.c, update_client_decorations()): a shadow is the ring
+			// around a window, not a plate under it. Without this the plate is
+			// opaque behind a translucent window and hides the blur, which is
+			// how a fully transparent window came out solid shadow-blue.
+			wlr_scene_shadow_set_clipped_region(client->shadow,
+				(struct clipped_region) {
+					.area = { sigma, sigma, width, height },
+					.corners = wm->corner_radii,
+				});
 			// It belongs to the window's group, behind everything else in it
 			wlr_scene_node_reparent(&client->shadow->node, client->group);
 			wlr_scene_node_set_position(&client->shadow->node, -sigma, -sigma);

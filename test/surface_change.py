@@ -97,7 +97,7 @@ def main():
     # Not exact, and it cannot be while the blur is on: the blur samples the
     # pixels around it, and in the partial frame the ones outside the damage are
     # the previous composite rather than a fresh backdrop. Measured here: MAE
-    # 0.10, max_delta 10 (a pixel on the window's rounded edge), no pixel over 8.
+    # 0.34, max_delta 6 (a pixel on the window's rounded edge), no pixel over 8.
     # A window that did not refresh is 100 apart, which no limit here allows
     check_region_within(partial, complete, WINDOW,
                         "the natural damage covered the window")
