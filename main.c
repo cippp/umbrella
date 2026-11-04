@@ -99,6 +99,9 @@ struct client {
 
 	bool mapped;
 	unsigned commit_count;
+	// A popup is a surface of its own above the window, so the compositor
+	// counts them for `wait_popups`: a scenario cannot see the client's state
+	struct wl_listener new_popup;
 	struct wl_listener map;
 	// Every surface commit, for wait_committed: a scenario that changes the
 	// client's buffer has to know when the change arrived
@@ -143,6 +146,12 @@ struct wm {
 	// "wait_committed": the same, one commit later
 	int commit_wait;
 	unsigned commit_wait_count;
+
+	// "wait_popups": the popup count a command is waiting for, -1 for none,
+	// and the popups alive right now
+	int popup_wait;
+	int popup_count;
+	struct wl_list popup_watches;
 
 	// "settle" is answered at the next committed frame, not when it arrives
 	bool settle_pending;
@@ -592,6 +601,116 @@ static void handle_client_map(struct wl_listener *listener, void *data) {
 	}
 }
 
+/* Each popup is watched until it is gone: `wait_popups` reports how many of
+ * them are alive, and a scenario that closes a menu waits for that number
+ * instead of sleeping. */
+struct popup_watch {
+	struct wm *wm;
+	struct wlr_xdg_popup *popup;
+	// The popup is a scene node of its own, above its parent's: the scene does
+	// not build it from the protocol, the compositor is the one that does
+	struct wlr_scene_tree *tree;
+	// The initial commit is the first moment the surface is initialized, and a
+	// configure cannot be scheduled before it
+	bool configured;
+	struct wl_listener commit;
+	// A submenu is a popup of a popup, and it is wired the same way
+	struct wl_listener new_popup;
+	struct wl_listener destroy;
+	struct wl_list link; // wm.popup_watches
+};
+
+static void check_popup_wait(struct wm *wm) {
+	if (wm->popup_wait < 0 || wm->popup_count != wm->popup_wait) {
+		return;
+	}
+
+	wm->popup_wait = -1;
+	control_reply_ok(wm->control, "wait_popups");
+	control_reply_send(wm->control);
+}
+
+static void handle_popup_destroy(struct wl_listener *listener, void *data) {
+	struct popup_watch *watch = wl_container_of(listener, watch, destroy);
+	struct wm *wm = watch->wm;
+
+	wm->popup_count--;
+	wl_list_remove(&watch->commit.link);
+	wl_list_remove(&watch->new_popup.link);
+	wl_list_remove(&watch->destroy.link);
+	wl_list_remove(&watch->link);
+	free(watch);
+	check_popup_wait(wm);
+}
+
+/* A popup is configured by the compositor, not by its initial commit: without
+ * this the client never gets a size and never draws one. The configure waits for
+ * the initial commit, because the xdg surface is not initialized before it (and
+ * schedule_configure() asserts on that). */
+static void handle_popup_initial_commit(struct wl_listener *listener,
+		void *data) {
+	struct popup_watch *watch = wl_container_of(listener, watch, commit);
+	struct wm *wm = watch->wm;
+
+	if (watch->configured || !watch->popup->base->initialized) {
+		return;
+	}
+	watch->configured = true;
+
+	// Constrained to the first output: a popup asked for off-screen would stay
+	// there otherwise, and a scenario compares pixels inside the frame
+	if (!wl_list_empty(&wm->outputs)) {
+		struct output *output = wl_container_of(wm->outputs.next, output, link);
+		struct wlr_box box = { 0, 0, output->wlr_output->width,
+			output->wlr_output->height };
+		wlr_xdg_popup_unconstrain_from_box(watch->popup, &box);
+	} else {
+		wlr_xdg_surface_schedule_configure(watch->popup->base);
+	}
+}
+
+static void handle_popup_new_child(struct wl_listener *listener, void *data);
+
+static struct popup_watch *watch_popup(struct wm *wm,
+		struct wlr_scene_tree *parent, struct wlr_xdg_popup *popup) {
+	struct popup_watch *watch = calloc(1, sizeof(*watch));
+	if (watch == NULL) {
+		return NULL;
+	}
+	watch->wm = wm;
+	watch->popup = popup;
+	// Under the parent's tree, so moving a window moves its menus with it; the
+	// node destroys itself with the surface
+	watch->tree = wlr_scene_xdg_surface_create(parent, popup->base);
+	if (watch->tree == NULL) {
+		free(watch);
+		return NULL;
+	}
+
+	watch->commit.notify = handle_popup_initial_commit;
+	wl_signal_add(&popup->base->surface->events.commit, &watch->commit);
+	watch->new_popup.notify = handle_popup_new_child;
+	wl_signal_add(&popup->base->events.new_popup, &watch->new_popup);
+	watch->destroy.notify = handle_popup_destroy;
+	wl_signal_add(&popup->events.destroy, &watch->destroy);
+	wl_list_insert(&wm->popup_watches, &watch->link);
+	wm->popup_count++;
+	check_popup_wait(wm);
+	return watch;
+}
+
+static void handle_new_popup(struct wl_listener *listener, void *data) {
+	struct client *client = wl_container_of(listener, client, new_popup);
+
+	watch_popup(client->wm, client->scene_tree, data);
+}
+
+static void handle_popup_new_child(struct wl_listener *listener, void *data) {
+	struct popup_watch *watch = wl_container_of(listener, watch, new_popup);
+
+	watch_popup(watch->wm, watch->tree, data);
+}
+
 /* Every commit of the client's surface, counted, so that `wait_committed` can
  * answer at the next one. The scene's own listener was registered first, so the
  * damage of the commit has already been applied when this runs. */
@@ -634,6 +753,7 @@ static void handle_client_destroy(struct wl_listener *listener, void *data) {
 	if (client->initial_commit_added) {
 		wl_list_remove(&client->initial_commit.link);
 	}
+	wl_list_remove(&client->new_popup.link);
 	wl_list_remove(&client->map.link);
 	wl_list_remove(&client->commit.link);
 	wl_list_remove(&client->destroy.link);
@@ -688,6 +808,8 @@ static void handle_new_toplevel(struct wl_listener *listener, void *data) {
 		return;
 	}
 
+	client->new_popup.notify = handle_new_popup;
+	wl_signal_add(&toplevel->base->events.new_popup, &client->new_popup);
 	client->map.notify = handle_client_map;
 	wl_signal_add(&toplevel->base->surface->events.map, &client->map);
 	client->commit.notify = handle_client_commit;
@@ -947,6 +1069,38 @@ static void cmd_wait_committed(struct control *control, int argc, char **argv,
 	wm->commit_wait = client->id;
 	wm->commit_wait_count = client->commit_count;
 	// Answered at the commit, by handle_client_commit()
+}
+
+/*
+ * wait_popups <count>
+ *
+ * Answers when exactly that many popups are alive: a scenario that opens or
+ * closes a menu waits for the count, not for a sleep, because the client's
+ * change reaches the compositor asynchronously.
+ */
+static void cmd_wait_popups(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 2) {
+		control_reply_err(control, argv[0], "usage: %s <count>", argv[0]);
+		return;
+	}
+	int count = atoi(argv[1]);
+	if (count < 0) {
+		control_reply_err(control, argv[0], "a popup count cannot be negative");
+		return;
+	}
+	if (wm->popup_wait >= 0) {
+		control_reply_err(control, argv[0],
+			"another popup count is already waited for");
+		return;
+	}
+
+	wm->popup_wait = count;
+	// Answered now if the count already matches, otherwise when a popup goes or
+	// arrives (check_popup_wait())
+	check_popup_wait(wm);
 }
 
 /* The window's corners separately: `corner_radii <tl> <tr> <br> <bl>`. With all
@@ -1273,6 +1427,8 @@ int main(int argc, char **argv) {
 	struct wm wm = {0};
 	wl_list_init(&wm.outputs);
 	wl_list_init(&wm.clients);
+	wl_list_init(&wm.popup_watches);
+	wm.popup_wait = -1;
 
 	wm.display = wl_display_create();
 	if (wm.display == NULL) {
@@ -1364,6 +1520,7 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "focus", cmd_focus, &wm);
 	control_add_command(wm.control, "wait_mapped", cmd_wait_mapped, &wm);
 	control_add_command(wm.control, "wait_committed", cmd_wait_committed, &wm);
+	control_add_command(wm.control, "wait_popups", cmd_wait_popups, &wm);
 	control_add_command(wm.control, "add_output", cmd_add_output, &wm);
 	control_add_command(wm.control, "set_effects", cmd_set_effects, &wm);
 	control_add_command(wm.control, "corner_radii", cmd_corner_radii, &wm);

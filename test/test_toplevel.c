@@ -6,6 +6,8 @@
  * something the test chose.
  *
  *   test-toplevel [--size WxH] [--color RRGGBB[AA]] [--toggle RRGGBB[AA]]
+ *                 [--popup [--popup-toggle] [--popup-color RRGGBB[AA]]
+ *                  [--popup-size WxH]]
  *
  * The colour takes an alpha as a second half (`10101080`, the same value dwl's
  * scenarios use), and then the buffer is ARGB8888 instead of XRGB8888: a
@@ -15,6 +17,14 @@
  * `--toggle` is the colour the window commits on SIGUSR1 (the `signal_client`
  * command): that is how a scenario changes what a window contains without
  * depending on time, and the damage of that commit is what it compares.
+ *
+ * `--popup` puts a red surface the size of the window over its top-left corner,
+ * the way a menu covers what it opens from (dwl's test_window uses the window's
+ * size too): what it covers has to come back as the backdrop it was hiding when
+ * it goes away, and `--popup-size` makes it smaller when a scenario wants the
+ * damage to fall inside the window. `--popup-toggle` makes SIGUSR1 hide it
+ * instead of changing the colour, so the scenario can watch that area being
+ * redrawn.
  *
  * It exits on its own when the compositor goes away, so a scenario can kill the
  * compositor and be sure nothing is left behind.
@@ -39,6 +49,13 @@
 #define DEFAULT_WIDTH 200
 #define DEFAULT_HEIGHT 150
 #define DEFAULT_COLOR 0xffffffff
+// 0: the popup is the size of the window, like dwl's test_window. A menu that
+// covers the window is what dwl's damage_blur asks for: the blur has to be
+// re-sampled over the whole node, not just under a corner of it
+#define DEFAULT_POPUP_WIDTH 0
+#define DEFAULT_POPUP_HEIGHT 0
+// Opaque red, like dwl's menu in its scenarios
+#define DEFAULT_POPUP_COLOR 0xffff0000
 
 struct client {
 	struct wl_display *display;
@@ -60,6 +77,25 @@ struct client {
 	uint32_t toggle_color;
 	bool toggle_has_alpha;
 	bool has_toggle;
+
+	// A popup over the window, like a menu or a notification, in a surface of
+	// its own: it is what makes the compositor damage a region that was covered
+	// by another surface
+	struct wl_surface *popup_surface;
+	struct xdg_surface *popup_xdg_surface;
+	struct xdg_popup *popup;
+	uint32_t popup_color;
+	bool popup_has_alpha;
+	int popup_width;
+	int popup_height;
+	bool has_popup;
+	// The first commit is part of the creation: it is what asks the compositor
+	// for the configure, and the buffer goes in afterwards
+	bool popup_xdg_configured;
+	bool popup_configured;
+	bool popup_visible;
+	// SIGUSR1 shows and hides it instead of changing the colour
+	bool popup_toggle;
 };
 
 /* A signal handler cannot talk to Wayland, so it wakes the loop through a pipe:
@@ -67,6 +103,8 @@ struct client {
 static int signal_pipe[2] = { -1, -1 };
 
 static void handle_sigusr1(int signal_number);
+static bool draw_popup(struct client *client);
+static void create_popup(struct client *client);
 
 static void handle_ping(void *data, struct xdg_wm_base *wm_base, uint32_t serial) {
 	xdg_wm_base_pong(wm_base, serial);
@@ -134,9 +172,13 @@ static int create_shm_file(size_t size) {
 	return fd;
 }
 
-static bool draw(struct client *client) {
-	int stride = client->width * 4;
-	size_t size = (size_t)stride * (size_t)client->height;
+/* One flat buffer of one colour, attached to any surface and committed. The
+ * buffer lives as long as the process: the compositor may still be holding it,
+ * and releasing it early would be a protocol error. */
+static bool draw_solid(struct client *client, struct wl_surface *surface,
+		int width, int height, uint32_t color, bool has_alpha) {
+	int stride = width * 4;
+	size_t size = (size_t)stride * (size_t)height;
 
 	int fd = create_shm_file(size);
 	if (fd < 0) {
@@ -148,24 +190,26 @@ static bool draw(struct client *client) {
 		return false;
 	}
 	for (size_t i = 0; i < size / sizeof(*data); i++) {
-		data[i] = client->color;
+		data[i] = color;
 	}
 	munmap(data, size);
 
 	struct wl_shm_pool *pool = wl_shm_create_pool(client->shm, fd, (int32_t)size);
-	struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, client->width,
-		client->height, stride,
-		client->has_alpha ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888);
+	struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, width, height,
+		stride, has_alpha ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888);
 	wl_shm_pool_destroy(pool);
 	// The buffer holds the file open; the fd itself is not needed any more
 	close(fd);
 
-	wl_surface_attach(client->surface, buffer, 0, 0);
-	wl_surface_damage_buffer(client->surface, 0, 0, client->width, client->height);
-	wl_surface_commit(client->surface);
-	// The buffer lives as long as the process: the compositor may still be
-	// holding it, and releasing it early would be a protocol error
+	wl_surface_attach(surface, buffer, 0, 0);
+	wl_surface_damage_buffer(surface, 0, 0, width, height);
+	wl_surface_commit(surface);
 	return true;
+}
+
+static bool draw(struct client *client) {
+	return draw_solid(client, client->surface, client->width, client->height,
+		client->color, client->has_alpha);
 }
 
 static void handle_global(void *data, struct wl_registry *registry, uint32_t name,
@@ -231,6 +275,118 @@ static bool parse_color(const char *value, uint32_t *color, bool *has_alpha) {
 	return true;
 }
 
+/* --- the popup ---------------------------------------------------------- */
+
+static void handle_popup_xdg_surface_configure(void *data,
+		struct xdg_surface *surface, uint32_t serial) {
+	struct client *client = data;
+
+	xdg_surface_ack_configure(surface, serial);
+	client->popup_xdg_configured = true;
+	if (client->popup_configured) {
+		draw_popup(client);
+	}
+}
+
+static const struct xdg_surface_listener popup_xdg_surface_listener = {
+	.configure = handle_popup_xdg_surface_configure,
+};
+
+static void handle_popup_configure(void *data, struct xdg_popup *popup,
+		int32_t x, int32_t y, int32_t width, int32_t height) {
+	struct client *client = data;
+
+	// The compositor may have moved or resized it (unconstrain): its size wins
+	if (width > 0 && height > 0) {
+		client->popup_width = width;
+		client->popup_height = height;
+	}
+	client->popup_configured = true;
+	if (client->popup_xdg_configured) {
+		draw_popup(client);
+	}
+}
+
+static void handle_popup_done(void *data, struct xdg_popup *popup) {
+	struct client *client = data;
+
+	// Dismissed (a click outside, typically): the surface is unmapped, and the
+	// scenario sees it in the compositor's popup count
+	client->popup_visible = false;
+}
+
+static const struct xdg_popup_listener popup_listener = {
+	.configure = handle_popup_configure,
+	.popup_done = handle_popup_done,
+};
+
+/* The popup is a surface of the compositor's composition like any other: a
+ * separate node in the scene, over the window, which is what makes a scenario
+ * look at what a surface hiding part of the backdrop did to the damage. */
+static bool draw_popup(struct client *client) {
+	if (!draw_solid(client, client->popup_surface, client->popup_width,
+			client->popup_height, client->popup_color,
+			client->popup_has_alpha)) {
+		return false;
+	}
+	client->popup_visible = true;
+	return true;
+}
+
+/* Unmapping would leave the popup object alive, and the compositor counts
+ * objects, not mapped surfaces: closing it means destroying it, like a menu
+ * that is dismissed. */
+static void destroy_popup(struct client *client) {
+	if (client->popup != NULL) {
+		xdg_popup_destroy(client->popup);
+		client->popup = NULL;
+	}
+	if (client->popup_xdg_surface != NULL) {
+		xdg_surface_destroy(client->popup_xdg_surface);
+		client->popup_xdg_surface = NULL;
+	}
+	if (client->popup_surface != NULL) {
+		wl_surface_destroy(client->popup_surface);
+		client->popup_surface = NULL;
+	}
+	client->popup_xdg_configured = false;
+	client->popup_configured = false;
+	client->popup_visible = false;
+}
+
+static void create_popup(struct client *client) {
+	if (client->popup != NULL) {
+		return;
+	}
+	struct xdg_positioner *positioner = xdg_wm_base_create_positioner(client->wm_base);
+	int width = client->popup_width > 0 ? client->popup_width : client->width;
+	int height = client->popup_height > 0 ? client->popup_height : client->height;
+
+	// Over the window's top-left corner: what it covers is the window's own
+	// backdrop, the region a blur has to be re-sampled in
+	xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+	xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+	// The protocol wants both a size and a non-zero anchor rectangle
+	xdg_positioner_set_size(positioner, width, height);
+	xdg_positioner_set_anchor_rect(positioner, 0, 0, width, height);
+	xdg_positioner_set_constraint_adjustment(positioner,
+		XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y);
+
+	client->popup_surface = wl_compositor_create_surface(client->compositor);
+	client->popup_xdg_surface = xdg_wm_base_get_xdg_surface(client->wm_base,
+		client->popup_surface);
+	xdg_surface_add_listener(client->popup_xdg_surface,
+		&popup_xdg_surface_listener, client);
+	client->popup = xdg_surface_get_popup(client->popup_xdg_surface,
+		client->xdg_surface, positioner);
+	xdg_popup_add_listener(client->popup, &popup_listener, client);
+	xdg_positioner_destroy(positioner);
+
+	// The first commit has no buffer: it is what gets the configure, and both
+	// the popup's and its xdg surface's have to arrive before the buffer
+	wl_surface_commit(client->popup_surface);
+}
+
 static void handle_sigusr1(int signal_number) {
 	(void)signal_number;
 	const char byte = 1;
@@ -240,9 +396,21 @@ static void handle_sigusr1(int signal_number) {
 	(void)written;
 }
 
-/* The SIGUSR1 arrives on the pipe: switch to the other colour and commit one
- * full buffer of it, which is the new content the compositor has to damage. */
+/* The SIGUSR1 arrives on the pipe: hide the popup (`--popup-toggle`) or switch
+ * to the other colour and commit a full buffer of it (`--toggle`), which is the
+ * new content the compositor has to damage. */
 static bool apply_toggle(struct client *client) {
+	if (client->popup_toggle) {
+		// Opening and closing it: what it covered is damaged back to what was
+		// underneath, which is what a scenario compares
+		if (client->popup != NULL) {
+			destroy_popup(client);
+		} else {
+			create_popup(client);
+		}
+		return true;
+	}
+
 	uint32_t color = client->color;
 	bool has_alpha = client->has_alpha;
 	client->color = client->toggle_color;
@@ -258,6 +426,9 @@ int main(int argc, char **argv) {
 		.width = DEFAULT_WIDTH,
 		.height = DEFAULT_HEIGHT,
 		.color = DEFAULT_COLOR,
+		.popup_width = DEFAULT_POPUP_WIDTH,
+		.popup_height = DEFAULT_POPUP_HEIGHT,
+		.popup_color = DEFAULT_POPUP_COLOR,
 	};
 
 	for (int i = 1; i < argc; i++) {
@@ -278,9 +449,30 @@ int main(int argc, char **argv) {
 				return 1;
 			}
 			client.has_toggle = true;
+		} else if (strcmp(argv[i], "--popup") == 0) {
+			client.has_popup = true;
+		} else if (strcmp(argv[i], "--popup-toggle") == 0) {
+			// SIGUSR1 hides the popup instead of changing the colour
+			client.has_popup = true;
+			client.popup_toggle = true;
+			client.has_toggle = true;
+		} else if (strcmp(argv[i], "--popup-color") == 0 && i + 1 < argc) {
+			if (!parse_color(argv[++i], &client.popup_color,
+					&client.popup_has_alpha)) {
+				fprintf(stderr, "test-toplevel: --popup-color wants RRGGBB or"
+					" RRGGBBAA\n");
+				return 1;
+			}
+		} else if (strcmp(argv[i], "--popup-size") == 0 && i + 1 < argc) {
+			if (!parse_size(argv[++i], &client.popup_width,
+					&client.popup_height)) {
+				fprintf(stderr, "test-toplevel: --popup-size wants WxH\n");
+				return 1;
+			}
 		} else {
 			fprintf(stderr, "usage: %s [--size WxH] [--color RRGGBB[AA]]"
-				" [--toggle RRGGBB[AA]]\n", argv[0]);
+				" [--toggle RRGGBB[AA]] [--popup [--popup-toggle]"
+				" [--popup-color RRGGBB[AA]] [--popup-size WxH]]\n", argv[0]);
 			return 1;
 		}
 	}
@@ -328,7 +520,14 @@ int main(int argc, char **argv) {
 	printf("test-toplevel: mapped %dx%d\n", client.width, client.height);
 	fflush(stdout);
 
-	if (client.has_toggle) {
+	if (client.has_popup) {
+		// Only after the window has a buffer, and after the compositor has seen
+		// it: a popup needs a mapped parent, and the commit that maps it is still
+		// in flight at this point
+		wl_display_roundtrip(client.display);
+		create_popup(&client);
+	}
+	if (client.has_popup || client.has_toggle) {
 		if (pipe(signal_pipe) < 0) {
 			fprintf(stderr, "test-toplevel: cannot create the signal pipe\n");
 			return 1;
