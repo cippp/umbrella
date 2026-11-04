@@ -27,8 +27,10 @@
 #include <drm_fourcc.h>
 #include <wayland-server-core.h>
 #include <wlr/backend/headless.h>
+#include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/allocator.h>
 #include <wlr/render/wlr_renderer.h>
+#include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_scene.h>
@@ -50,7 +52,8 @@
 #define BORDER_WIDTH 4
 static const float BORDER_FOCUSED[4] = {0.0f, 0.33f, 0.47f, 1.0f};   // #005577
 static const float BORDER_UNFOCUSED[4] = {0.27f, 0.27f, 0.27f, 1.0f}; // #444444
-static const float BACKGROUND[4] = {0.0f, 1.0f, 0.0f, 1.0f};           // #00ff00
+// The backdrop defaults to #00ff00 (see struct wallpaper for the pattern a
+// scenario can ask for instead)
 // Blue, like dwl's test configuration, for the same reason it is blue there: a
 // black shadow on a green background cannot be told from the green channel, and
 // a scenario written for one compositor can then run on the other.
@@ -59,12 +62,26 @@ static const float BACKGROUND[4] = {0.0f, 1.0f, 0.0f, 1.0f};           // #00ff0
 // scenario written for one compositor can then assert its numbers on the other.
 static const float SHADOW_COLOR[4] = {0.0f, 0.0f, 1.0f, 1.0f};
 
+/* The backdrop, generated rather than decoded from an image: a scenario needs
+ * cells it knows to the pixel, and a test binary has no business pulling an
+ * image decoder in for its background. dwl's test wallpapers are generated the
+ * same way (tools/gen_assets.py), so `checker 16 00ff00 ffffff` is the same
+ * picture as its checker_green_16.png and a ported scenario's numbers stay
+ * comparable. `cell` 0 is a solid colour. */
+struct wallpaper {
+	int cell;
+	uint32_t a;
+	uint32_t b;
+};
+
 struct wm;
 
 struct output {
 	struct wm *wm;
 	struct wlr_output *wlr_output;
 	struct wlr_scene_output *scene_output;
+	// The wallpaper's node, replaced when a scenario changes the pattern
+	struct wlr_scene_buffer *background;
 
 	struct wl_listener frame;
 	struct wl_listener commit;
@@ -176,6 +193,10 @@ struct wm {
 	// needs one corner rounded and three square, because a symmetric shape would
 	// not show a corner mapped to the wrong place.
 	struct fx_corner_radii corner_radii;
+
+	// The backdrop under everything: solid green unless a scenario asks for the
+	// checker, which is what gives a blur something to actually blur
+	struct wallpaper wallpaper;
 };
 
 /* Destroys whatever exists, in the order wlroots wants: no listener may be left
@@ -361,6 +382,82 @@ static void handle_output_destroy(struct wl_listener *listener, void *data) {
 	free(output);
 }
 
+/* The wallpaper's pixels, in main memory. The compositor's allocator is the
+ * renderer's (a GBM one here), and its buffers cannot be mapped by the CPU: a
+ * pattern has to be written before it is uploaded, so this is a buffer of its
+ * own that the renderer copies from. */
+struct wallpaper_buffer {
+	struct wlr_buffer base;
+	uint32_t *pixels;
+	size_t stride;
+};
+
+static void wallpaper_buffer_destroy(struct wlr_buffer *wlr_buffer) {
+	struct wallpaper_buffer *buffer = wl_container_of(wlr_buffer, buffer, base);
+	free(buffer->pixels);
+	free(buffer);
+}
+
+static bool wallpaper_buffer_begin_data_ptr_access(
+		struct wlr_buffer *wlr_buffer, uint32_t flags, void **data,
+		uint32_t *format, size_t *stride) {
+	struct wallpaper_buffer *buffer = wl_container_of(wlr_buffer, buffer, base);
+	*data = buffer->pixels;
+	*format = DRM_FORMAT_XRGB8888;
+	*stride = buffer->stride;
+	return true;
+}
+
+static void wallpaper_buffer_end_data_ptr_access(struct wlr_buffer *wlr_buffer) {
+}
+
+static const struct wlr_buffer_impl wallpaper_buffer_impl = {
+	.destroy = wallpaper_buffer_destroy,
+	.begin_data_ptr_access = wallpaper_buffer_begin_data_ptr_access,
+	.end_data_ptr_access = wallpaper_buffer_end_data_ptr_access,
+};
+
+/* Builds one output's wallpaper: a single scene buffer, filled here, rather than
+ * a node per cell (1280x720 of 16 px cells would be 3600 rects drawn every
+ * frame). XRGB8888 because the backdrop is opaque. */
+static struct wlr_scene_buffer *wallpaper_create(struct wm *wm,
+		struct wlr_scene_tree *parent, const struct wlr_box *box) {
+	struct wallpaper_buffer *buffer = calloc(1, sizeof(*buffer));
+	if (buffer == NULL) {
+		return NULL;
+	}
+	buffer->stride = (size_t)box->width * 4;
+	buffer->pixels = malloc(buffer->stride * (size_t)box->height);
+	if (buffer->pixels == NULL) {
+		free(buffer);
+		return NULL;
+	}
+	wlr_buffer_init(&buffer->base, &wallpaper_buffer_impl, box->width,
+		box->height);
+
+	int cell = wm->wallpaper.cell;
+	for (int y = 0; y < box->height; y++) {
+		uint32_t *row = (uint32_t *)((char *)buffer->pixels
+			+ (size_t)y * buffer->stride);
+		for (int x = 0; x < box->width; x++) {
+			bool other = cell > 0 && (((x / cell) + (y / cell)) % 2 == 1);
+			row[x] = other ? wm->wallpaper.b : wm->wallpaper.a;
+		}
+	}
+
+	struct wlr_scene_buffer *scene_buffer = wlr_scene_buffer_create(parent,
+		&buffer->base);
+	// The scene holds its own reference from here on
+	wlr_buffer_drop(&buffer->base);
+	if (scene_buffer == NULL) {
+		return NULL;
+	}
+
+	wlr_scene_node_set_position(&scene_buffer->node, box->x, box->y);
+	wlr_scene_node_lower_to_bottom(&scene_buffer->node);
+	return scene_buffer;
+}
+
 static void add_output(struct wm *wm, struct wlr_output *wlr_output) {
 	struct output *output = calloc(1, sizeof(*output));
 	if (output == NULL) {
@@ -385,17 +482,13 @@ static void add_output(struct wm *wm, struct wlr_output *wlr_output) {
 	wlr_scene_output_layout_add_output(wm->scene_layout, layout_output,
 		output->scene_output);
 
-	// A solid background under everything, at the output's place in the layout:
-	// a capture of a bare scene would otherwise be black, and a shadow (black,
-	// 50%) on black cannot be measured.
+	// A background under everything, at the output's place in the layout: a
+	// capture of a bare scene would otherwise be black, and a shadow (black,
+	// 50%) on black cannot be measured. Green and solid by default; a scenario
+	// that measures a blur asks for the checker.
 	struct wlr_box box;
 	wlr_output_layout_get_box(wm->output_layout, wlr_output, &box);
-	struct wlr_scene_rect *background = wlr_scene_rect_create(&wm->scene->tree,
-		box.width, box.height, BACKGROUND);
-	if (background != NULL) {
-		wlr_scene_node_set_position(&background->node, box.x, box.y);
-		wlr_scene_node_lower_to_bottom(&background->node);
-	}
+	output->background = wallpaper_create(wm, &wm->scene->tree, &box);
 
 	// A headless output starts disabled, and a disabled output never asks for a
 	// frame: enabling it is what makes the scene render at all.
@@ -1208,6 +1301,81 @@ static void cmd_output_transform(struct control *control, int argc, char **argv,
 	control_reply_ok(control, argv[0]);
 }
 
+/* Parses a #RRGGBB (the # is optional) into XRGB8888. */
+static bool parse_rgb(const char *text, uint32_t *out) {
+	const char *digits = text[0] == '#' ? text + 1 : text;
+	char *end = NULL;
+	unsigned long value = strtoul(digits, &end, 16);
+	if (*digits == '\0' || (end != NULL && *end != '\0') || value > 0xffffff) {
+		return false;
+	}
+	*out = (uint32_t)value;
+	return true;
+}
+
+/*
+ * set_wallpaper solid <RRGGBB>
+ * set_wallpaper checker <cell> <RRGGBB> <RRGGBB>
+ *
+ * Replaces the backdrop of every output. A blur of a uniform colour is a uniform
+ * colour: a scenario that wants to see whether the blur sampled what is behind a
+ * window needs a pattern, and the 16 px checker is dwl's test wallpaper.
+ *
+ * The old node is destroyed instead of being redrawn into: the scene then
+ * damages what it covered, and the blur sees the change as it sees any other
+ * backdrop change — a cached blur that does not refresh here is the finding, not
+ * something to paper over by invalidating the cache from the command.
+ */
+static void cmd_set_wallpaper(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+	struct wallpaper wallpaper;
+
+	if (argc == 3 && strcmp(argv[1], "solid") == 0) {
+		if (!parse_rgb(argv[2], &wallpaper.a)) {
+			control_reply_err(control, argv[0], "%s is not #RRGGBB", argv[2]);
+			return;
+		}
+		wallpaper.cell = 0;
+		wallpaper.b = wallpaper.a;
+	} else if (argc == 5 && strcmp(argv[1], "checker") == 0) {
+		wallpaper.cell = atoi(argv[2]);
+		if (wallpaper.cell <= 0) {
+			control_reply_err(control, argv[0], "the cell must be positive");
+			return;
+		}
+		if (!parse_rgb(argv[3], &wallpaper.a)
+				|| !parse_rgb(argv[4], &wallpaper.b)) {
+			control_reply_err(control, argv[0], "the colours must be #RRGGBB");
+			return;
+		}
+	} else {
+		control_reply_err(control, argv[0],
+			"usage: %s solid <RRGGBB> | %s checker <cell> <RRGGBB> <RRGGBB>",
+			argv[0], argv[0]);
+		return;
+	}
+
+	wm->wallpaper = wallpaper;
+	struct output *output;
+	wl_list_for_each(output, &wm->outputs, link) {
+		if (output->background != NULL) {
+			wlr_scene_node_destroy(&output->background->node);
+			output->background = NULL;
+		}
+		struct wlr_box box;
+		wlr_output_layout_get_box(wm->output_layout, output->wlr_output, &box);
+		output->background = wallpaper_create(wm, &wm->scene->tree, &box);
+		if (output->background == NULL) {
+			control_reply_err(control, argv[0], "%s: the wallpaper was rejected",
+				output->wlr_output->name);
+			return;
+		}
+	}
+
+	control_reply_ok(control, argv[0]);
+}
+
 /* Gives the focus to a client: its border turns blue, it goes to the top of the
  * stack, and every other border turns grey. 0 drops the focus entirely. */
 static void cmd_focus(struct control *control, int argc, char **argv, void *data) {
@@ -1439,6 +1607,9 @@ int main(int argc, char **argv) {
 	wl_list_init(&wm.clients);
 	wl_list_init(&wm.popup_watches);
 	wm.popup_wait = -1;
+	// Solid green, as the rect this replaced was: a scenario that wants a
+	// backdrop with something to blur asks for the checker
+	wm.wallpaper = (struct wallpaper){ .cell = 0, .a = 0x00ff00, .b = 0xffffff };
 
 	wm.display = wl_display_create();
 	if (wm.display == NULL) {
@@ -1533,6 +1704,7 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "wait_popups", cmd_wait_popups, &wm);
 	control_add_command(wm.control, "add_output", cmd_add_output, &wm);
 	control_add_command(wm.control, "set_effects", cmd_set_effects, &wm);
+	control_add_command(wm.control, "set_wallpaper", cmd_set_wallpaper, &wm);
 	control_add_command(wm.control, "corner_radii", cmd_corner_radii, &wm);
 	control_add_command(wm.control, "output_transform", cmd_output_transform, &wm);
 	// The harness and the old scenarios say dump_framebuffer; a scenario written
