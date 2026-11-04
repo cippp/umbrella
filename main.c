@@ -489,13 +489,14 @@ static void client_apply_effects(struct client *client) {
 		// at the window and gone at the node's edge. dwl places its shadow the
 		// same way, which is what lets one scenario's numbers mean something on
 		// both.
-		// The shadow takes one radius for its four corners, so a window whose
-		// corners differ gets the top-left one, the only one the API can hold
+		// The shadow rounds with the window's corners, per corner: a window with
+		// one rounded corner has a shadow with one rounded corner
 		int sigma = (int)(wm->shadow_sigma + 0.5f);
 		client->shadow = wlr_scene_shadow_create(&wm->scene->tree,
-			width + 2 * sigma, height + 2 * sigma, wm->corner_radii.top_left,
-			wm->shadow_sigma, SHADOW_COLOR);
+			width + 2 * sigma, height + 2 * sigma, 0, wm->shadow_sigma,
+			SHADOW_COLOR);
 		if (client->shadow != NULL) {
+			wlr_scene_shadow_set_corner_radii(client->shadow, wm->corner_radii);
 			// It belongs to the window's group, behind everything else in it
 			wlr_scene_node_reparent(&client->shadow->node, client->group);
 			wlr_scene_node_set_position(&client->shadow->node, -sigma, -sigma);
