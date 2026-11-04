@@ -14,6 +14,7 @@
  * The control channel is one line here: everything else about it belongs to the
  * channel library or to the commands registered on it.
  */
+#include <errno.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -78,6 +79,9 @@ struct output {
 struct client {
 	struct wm *wm;
 	int id;
+	// For signal_client: the test client changes its buffer on SIGUSR1, which
+	// is how a scenario changes the content without depending on time
+	pid_t pid;
 	struct wlr_xdg_toplevel *toplevel;
 	// The window and its effects share this node, so moving the window moves
 	// the decorations with it
@@ -94,7 +98,11 @@ struct client {
 	int border_count;
 
 	bool mapped;
+	unsigned commit_count;
 	struct wl_listener map;
+	// Every surface commit, for wait_committed: a scenario that changes the
+	// client's buffer has to know when the change arrived
+	struct wl_listener commit;
 	struct wl_listener destroy;
 	// Until the first commit the xdg surface is not initialized, and it cannot be
 	// configured before that
@@ -132,6 +140,9 @@ struct wm {
 
 	// "wait_mapped": the id a command is waiting for, 0 for none
 	int map_wait;
+	// "wait_committed": the same, one commit later
+	int commit_wait;
+	unsigned commit_wait_count;
 
 	// "settle" is answered at the next committed frame, not when it arrives
 	bool settle_pending;
@@ -575,6 +586,22 @@ static void handle_client_map(struct wl_listener *listener, void *data) {
 	}
 }
 
+/* Every commit of the client's surface, counted, so that `wait_committed` can
+ * answer at the next one. The scene's own listener was registered first, so the
+ * damage of the commit has already been applied when this runs. */
+static void handle_client_commit(struct wl_listener *listener, void *data) {
+	struct client *client = wl_container_of(listener, client, commit);
+	struct wm *wm = client->wm;
+
+	client->commit_count++;
+	if (wm->commit_wait == client->id &&
+			client->commit_count > wm->commit_wait_count) {
+		wm->commit_wait = 0;
+		control_reply_ok(wm->control, "wait_committed");
+		control_reply_send(wm->control);
+	}
+}
+
 /* A client does not map until it has been configured. The toplevel exists before
  * the client's initial commit, and wlr_xdg_surface_schedule_configure() asserts
  * on an uninitialized surface — so the configure is sent on that commit, which
@@ -602,11 +629,15 @@ static void handle_client_destroy(struct wl_listener *listener, void *data) {
 		wl_list_remove(&client->initial_commit.link);
 	}
 	wl_list_remove(&client->map.link);
+	wl_list_remove(&client->commit.link);
 	wl_list_remove(&client->destroy.link);
 	wl_list_remove(&client->link);
 	if (client->wm->map_wait == client->id) {
 		// The window it was waiting for is gone; the command can only be told
 		client->wm->map_wait = 0;
+	}
+	if (client->wm->commit_wait == client->id) {
+		client->wm->commit_wait = 0;
 	}
 	if (client->wm->focused == client->id) {
 		// Nothing has the focus until something else asks for it
@@ -632,6 +663,12 @@ static void handle_new_toplevel(struct wl_listener *listener, void *data) {
 	client->wm = wm;
 	client->id = ++wm->next_client_id;
 	client->toplevel = toplevel;
+	client->pid = 0;
+	if (toplevel->base->surface->resource != NULL) {
+		wl_client_get_credentials(
+			wl_resource_get_client(toplevel->base->surface->resource),
+			&client->pid, NULL, NULL);
+	}
 	client->group = wlr_scene_tree_create(&wm->scene->tree);
 	if (client->group == NULL) {
 		free(client);
@@ -647,6 +684,8 @@ static void handle_new_toplevel(struct wl_listener *listener, void *data) {
 
 	client->map.notify = handle_client_map;
 	wl_signal_add(&toplevel->base->surface->events.map, &client->map);
+	client->commit.notify = handle_client_commit;
+	wl_signal_add(&toplevel->base->surface->events.commit, &client->commit);
 	client->destroy.notify = handle_client_destroy;
 	wl_signal_add(&toplevel->events.destroy, &client->destroy);
 	client->initial_commit.notify = handle_client_initial_commit;
@@ -661,12 +700,7 @@ static void handle_new_toplevel(struct wl_listener *listener, void *data) {
 		return;
 	}
 
-	pid_t pid = 0;
-	if (toplevel->base->surface->resource != NULL) {
-		wl_client_get_credentials(
-			wl_resource_get_client(toplevel->base->surface->resource), &pid, NULL,
-			NULL);
-	}
+	pid_t pid = client->pid;
 	if (pid <= 0 || getpgid(pid) != wm->spawn_pgid) {
 		return;
 	}
@@ -759,6 +793,57 @@ static struct client *find_client(struct wm *wm, int id) {
 	return NULL;
 }
 
+/*
+ * signal_client <id> <USR1|USR2|HUP|TERM|number>
+ *
+ * The test client commits a buffer of another color on SIGUSR1: this is how a
+ * scenario changes the content of a window without depending on time. The
+ * signal goes to the process, not to its group, so a client that forked keeps
+ * its own handler.
+ */
+static void cmd_signal_client(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 3) {
+		control_reply_err(control, argv[0],
+			"usage: %s <id> <USR1|USR2|HUP|TERM|number>", argv[0]);
+		return;
+	}
+	struct client *client = find_client(wm, atoi(argv[1]));
+	if (client == NULL) {
+		control_reply_err(control, argv[0], "no client %s", argv[1]);
+		return;
+	}
+
+	int signo;
+	if (strcmp(argv[2], "USR1") == 0) {
+		signo = SIGUSR1;
+	} else if (strcmp(argv[2], "USR2") == 0) {
+		signo = SIGUSR2;
+	} else if (strcmp(argv[2], "HUP") == 0) {
+		signo = SIGHUP;
+	} else if (strcmp(argv[2], "TERM") == 0) {
+		signo = SIGTERM;
+	} else {
+		signo = atoi(argv[2]);
+	}
+	if (signo <= 0) {
+		control_reply_err(control, argv[0], "unknown signal: %s", argv[2]);
+		return;
+	}
+	if (client->pid <= 0) {
+		control_reply_err(control, argv[0], "client %s has no pid", argv[1]);
+		return;
+	}
+	if (kill(client->pid, signo) != 0) {
+		control_reply_err(control, argv[0], "%d: %s", client->pid,
+			strerror(errno));
+		return;
+	}
+	control_reply_ok(control, argv[0]);
+}
+
 /* Puts a window at a position, decorations included: they are children of the
  * client's group, so they follow without a second command. */
 static void cmd_move(struct control *control, int argc, char **argv, void *data) {
@@ -807,6 +892,32 @@ static void cmd_wait_mapped(struct control *control, int argc, char **argv,
 
 	wm->map_wait = client->id;
 	// Answered at the map, by handle_client_map()
+}
+
+/* Answers at the client's next surface commit. `signal_client` returns when the
+ * signal has been sent, not when the client has redrawn itself, so a scenario
+ * that wants to look at the damage of the new buffer waits for this first. */
+static void cmd_wait_committed(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 2) {
+		control_reply_err(control, argv[0], "usage: wait_committed <id>");
+		return;
+	}
+	struct client *client = find_client(wm, atoi(argv[1]));
+	if (client == NULL) {
+		control_reply_err(control, argv[0], "no client %s", argv[1]);
+		return;
+	}
+	if (wm->commit_wait != 0) {
+		control_reply_err(control, argv[0], "another commit is already waited for");
+		return;
+	}
+
+	wm->commit_wait = client->id;
+	wm->commit_wait_count = client->commit_count;
+	// Answered at the commit, by handle_client_commit()
 }
 
 /* The window's corners separately: `corner_radii <tl> <tr> <br> <bl>`. With all
@@ -959,10 +1070,12 @@ static void cmd_add_output(struct control *control, int argc, char **argv,
  *
  * Renders one complete frame and writes it as PPM. `-` is the first output, so
  * a scenario that does not care about the name does not have to learn it.
+ *
+ * `dump_partial` is the same capture without the full damage: the frame keeps
+ * what the compositor's own damage rendered since the last complete one.
  */
-static void cmd_dump(struct control *control, int argc, char **argv, void *data) {
-	struct wm *wm = data;
-
+static void cmd_dump_common(struct control *control, int argc, char **argv,
+		struct wm *wm, bool natural) {
 	if (argc != 3) {
 		control_reply_err(control, argv[0], "usage: %s <output|-> <path>",
 			argv[0]);
@@ -995,13 +1108,27 @@ static void cmd_dump(struct control *control, int argc, char **argv, void *data)
 		return;
 	}
 
-	// The whole output, so the capture is of a complete frame and not of the
-	// damage the compositor happened to have
-	pixman_region32_t whole;
-	pixman_region32_init_rect(&whole, 0, 0, match->wlr_output->width,
-		match->wlr_output->height);
-	wlr_scene_output_damage(match->scene_output, &whole);
-	pixman_region32_fini(&whole);
+	if (natural) {
+		// A capture that does not redraw everything: one pixel in the corner
+		// makes the commit happen, and the rest of the buffer keeps what the
+		// frames since the last complete render produced — the result of the
+		// *natural* damage. wlroots asks the backend to repaint the union over
+		// the swapchain, so the pixels of the other buffers survive too. This is
+		// the only way to look at what a partial render left on screen; `dump`
+		// full-damages the output and can only ever show a complete frame.
+		pixman_region32_t corner;
+		pixman_region32_init_rect(&corner, 0, 0, 1, 1);
+		wlr_scene_output_damage(match->scene_output, &corner);
+		pixman_region32_fini(&corner);
+	} else {
+		// The whole output, so the capture is of a complete frame and not of the
+		// damage the compositor happened to have
+		pixman_region32_t whole;
+		pixman_region32_init_rect(&whole, 0, 0, match->wlr_output->width,
+			match->wlr_output->height);
+		wlr_scene_output_damage(match->scene_output, &whole);
+		pixman_region32_fini(&whole);
+	}
 
 	snprintf(wm->dump_path, sizeof(wm->dump_path), "%s", argv[2]);
 	snprintf(wm->dump_command, sizeof(wm->dump_command), "%s", argv[0]);
@@ -1009,6 +1136,17 @@ static void cmd_dump(struct control *control, int argc, char **argv, void *data)
 	wm->dump_output = match->wlr_output;
 	wlr_output_schedule_frame(match->wlr_output);
 	// Answered at the commit, with the pixels
+}
+
+static void cmd_dump(struct control *control, int argc, char **argv, void *data) {
+	cmd_dump_common(control, argc, argv, data, false);
+}
+
+/* Like `dump`, but the frame keeps the damage the compositor produced by
+ * itself: a scenario compares it with the full render of the same state. */
+static void cmd_dump_partial(struct control *control, int argc, char **argv,
+		void *data) {
+	cmd_dump_common(control, argc, argv, data, true);
 }
 
 /*
@@ -1189,8 +1327,10 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "spawn_client", cmd_spawn_client, &wm);
 	control_add_command(wm.control, "settle", cmd_settle, &wm);
 	control_add_command(wm.control, "move", cmd_move, &wm);
+	control_add_command(wm.control, "signal_client", cmd_signal_client, &wm);
 	control_add_command(wm.control, "focus", cmd_focus, &wm);
 	control_add_command(wm.control, "wait_mapped", cmd_wait_mapped, &wm);
+	control_add_command(wm.control, "wait_committed", cmd_wait_committed, &wm);
 	control_add_command(wm.control, "add_output", cmd_add_output, &wm);
 	control_add_command(wm.control, "set_effects", cmd_set_effects, &wm);
 	control_add_command(wm.control, "corner_radii", cmd_corner_radii, &wm);
@@ -1199,6 +1339,8 @@ int main(int argc, char **argv) {
 	// for this project should not have to
 	control_add_command(wm.control, "dump_framebuffer", cmd_dump, &wm);
 	control_add_command(wm.control, "dump", cmd_dump, &wm);
+	// The frame it captures keeps the natural damage: the companion of `dump`
+	control_add_command(wm.control, "dump_partial", cmd_dump_partial, &wm);
 	control_add_command(wm.control, "quit", cmd_quit, &wm);
 
 	// The output is created after the listeners, so it goes through add_output()

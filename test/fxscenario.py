@@ -108,12 +108,22 @@ class Compositor:
                 names.append(line.split()[1])
         return names
 
-    def dump(self, output="-"):
-        """Renders one frame and returns it as a PPM image."""
+    def _dump(self, command, output):
         self.capture_count += 1
         path = os.path.join(self.runtime, "capture-%d.ppm" % self.capture_count)
-        self.ok("dump %s %s" % (output, path))
+        self.ok("%s %s %s" % (command, output, path))
         return read_ppm(path)
+
+    def dump(self, output="-"):
+        """Renders one complete frame and returns it as a PPM image."""
+        return self._dump("dump", output)
+
+    def dump_partial(self, output="-"):
+        """Renders a frame that keeps only the compositor's own damage: the
+        pixels outside it are what earlier frames left there, which is how a
+        partial render is looked at. `dump` full-damages the output and can only
+        ever show a complete frame."""
+        return self._dump("dump_partial", output)
 
     def log_tail(self):
         try:
@@ -207,6 +217,62 @@ def differing_pixels(a, b):
                                            b["width"], b["height"]))
     pa, pb = a["pixels"], b["pixels"]
     return sum(1 for i in range(0, len(pa), 3) if pa[i:i + 3] != pb[i:i + 3])
+
+
+def region_pixels(image, rect):
+    """(x, y, colour) for every pixel of an (x, y, w, h) rectangle."""
+    x, y, width, height = rect
+    if x < 0 or y < 0 or width <= 0 or height <= 0 or x + width > image["width"] \
+            or y + height > image["height"]:
+        raise ScenarioError("%dx%d at (%d, %d) is outside the %dx%d capture"
+                            % (width, height, x, y, image["width"],
+                               image["height"]))
+    stride = image["width"] * 3
+    for row in range(y, y + height):
+        start = row * stride + x * 3
+        for column in range(width):
+            offset = start + column * 3
+            yield x + column, row, image["pixels"][offset:offset + 3]
+
+
+def check_region_equals(a, b, rect, label, max_delta=0):
+    """Two captures agree inside a rectangle: at most `max_delta` per channel.
+    Zero (the default) means identical, and one byte of difference is the
+    finding."""
+    worst = 0
+    for (x, y, here), (_, _, there) in zip(region_pixels(a, rect),
+                                           region_pixels(b, rect)):
+        delta = max(abs(p - q) for p, q in zip(here, there))
+        if delta > worst:
+            worst = delta
+            if worst > max_delta:
+                raise ScenarioError("%s: (%d, %d) is %s against %s (%d apart, the"
+                                    " limit is %d)"
+                                    % (label, x, y, tuple(here), tuple(there),
+                                       delta, max_delta))
+    return worst
+
+
+def region_mean_difference(a, b, rect):
+    """The mean absolute difference per channel inside a rectangle, 0-255."""
+    total = 0
+    count = 0
+    for (_, _, here), (_, _, there) in zip(region_pixels(a, rect),
+                                           region_pixels(b, rect)):
+        total += sum(abs(p - q) for p, q in zip(here, there))
+        count += len(here)
+    return total / count if count else 0.0
+
+
+def check_region_differs(a, b, rect, label, minimum=1.0):
+    """Two captures disagree inside a rectangle by at least `minimum` on
+    average. A mean, not a count: a few pixels of antialiasing at the edge of a
+    moved window are not a change, a repainted interior is."""
+    mean = region_mean_difference(a, b, rect)
+    if mean < minimum:
+        raise ScenarioError("%s: the mean difference inside %s is %.2f, expected"
+                            " at least %.2f" % (label, rect, mean, minimum))
+    return mean
 
 
 def check_differs(a, b, label, minimum=1):

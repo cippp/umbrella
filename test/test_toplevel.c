@@ -5,17 +5,24 @@
  * are still tested on a real client's surface, only now the content is
  * something the test chose.
  *
- *   test-toplevel [--size WxH] [--color RRGGBB[AA]]
+ *   test-toplevel [--size WxH] [--color RRGGBB[AA]] [--toggle RRGGBB[AA]]
  *
  * The colour takes an alpha as a second half (`10101080`, the same value dwl's
  * scenarios use), and then the buffer is ARGB8888 instead of XRGB8888: a
  * translucent window is what makes the compositor blend, and a scenario that
  * moves one compares what it composited.
  *
+ * `--toggle` is the colour the window commits on SIGUSR1 (the `signal_client`
+ * command): that is how a scenario changes what a window contains without
+ * depending on time, and the damage of that commit is what it compares.
+ *
  * It exits on its own when the compositor goes away, so a scenario can kill the
  * compositor and be sure nothing is left behind.
  */
+#include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -48,7 +55,18 @@ struct client {
 	int height;
 	uint32_t color;
 	bool has_alpha;
+	// What SIGUSR1 switches to; both fields swap with the colour, because the
+	// two colours need not agree on whether they have an alpha
+	uint32_t toggle_color;
+	bool toggle_has_alpha;
+	bool has_toggle;
 };
+
+/* A signal handler cannot talk to Wayland, so it wakes the loop through a pipe:
+ * the SIGUSR1 only writes one byte, and the loop does the drawing. */
+static int signal_pipe[2] = { -1, -1 };
+
+static void handle_sigusr1(int signal_number);
 
 static void handle_ping(void *data, struct xdg_wm_base *wm_base, uint32_t serial) {
 	xdg_wm_base_pong(wm_base, serial);
@@ -213,6 +231,28 @@ static bool parse_color(const char *value, uint32_t *color, bool *has_alpha) {
 	return true;
 }
 
+static void handle_sigusr1(int signal_number) {
+	(void)signal_number;
+	const char byte = 1;
+	// A short write to a pipe is the one thing a handler may do; if the loop is
+	// behind, one byte per pending signal is all it needs
+	ssize_t written = write(signal_pipe[1], &byte, 1);
+	(void)written;
+}
+
+/* The SIGUSR1 arrives on the pipe: switch to the other colour and commit one
+ * full buffer of it, which is the new content the compositor has to damage. */
+static bool apply_toggle(struct client *client) {
+	uint32_t color = client->color;
+	bool has_alpha = client->has_alpha;
+	client->color = client->toggle_color;
+	client->has_alpha = client->toggle_has_alpha;
+	client->toggle_color = color;
+	client->toggle_has_alpha = has_alpha;
+
+	return draw(client);
+}
+
 int main(int argc, char **argv) {
 	struct client client = {
 		.width = DEFAULT_WIDTH,
@@ -231,8 +271,16 @@ int main(int argc, char **argv) {
 				fprintf(stderr, "test-toplevel: --color wants RRGGBB or RRGGBBAA\n");
 				return 1;
 			}
+		} else if (strcmp(argv[i], "--toggle") == 0 && i + 1 < argc) {
+			if (!parse_color(argv[++i], &client.toggle_color,
+					&client.toggle_has_alpha)) {
+				fprintf(stderr, "test-toplevel: --toggle wants RRGGBB or RRGGBBAA\n");
+				return 1;
+			}
+			client.has_toggle = true;
 		} else {
-			fprintf(stderr, "usage: %s [--size WxH] [--color RRGGBB[AA]]\n", argv[0]);
+			fprintf(stderr, "usage: %s [--size WxH] [--color RRGGBB[AA]]"
+				" [--toggle RRGGBB[AA]]\n", argv[0]);
 			return 1;
 		}
 	}
@@ -280,8 +328,54 @@ int main(int argc, char **argv) {
 	printf("test-toplevel: mapped %dx%d\n", client.width, client.height);
 	fflush(stdout);
 
+	if (client.has_toggle) {
+		if (pipe(signal_pipe) < 0) {
+			fprintf(stderr, "test-toplevel: cannot create the signal pipe\n");
+			return 1;
+		}
+		// Both ends non-blocking: the handler may only write and must not wait
+		// for room, and the loop drains what is there without waiting for more.
+		// Neither fd may survive into the compositor.
+		for (int i = 0; i < 2; i++) {
+			fcntl(signal_pipe[i], F_SETFD, FD_CLOEXEC);
+			fcntl(signal_pipe[i], F_SETFL, O_NONBLOCK);
+		}
+		struct sigaction sa = { .sa_handler = handle_sigusr1 };
+		sigemptyset(&sa.sa_mask);
+		sigaction(SIGUSR1, &sa, NULL);
+	}
+
 	// Stay connected: a scenario needs a mapped window, not a client that quits
-	while (wl_display_dispatch(client.display) >= 0) {
+	while (true) {
+		struct pollfd fds[2] = {
+			{ .fd = wl_display_get_fd(client.display), .events = POLLIN },
+			{ .fd = signal_pipe[0], .events = POLLIN },
+		};
+		if (wl_display_flush(client.display) < 0 && errno != EAGAIN) {
+			fprintf(stderr, "test-toplevel: the compositor went away\n");
+			return 1;
+		}
+		if (poll(fds, client.has_toggle ? 2 : 1, -1) < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			return 1;
+		}
+		if (client.has_toggle && (fds[1].revents & POLLIN)) {
+			char bytes[16];
+			while (read(signal_pipe[0], bytes, sizeof(bytes)) > 0) {
+			}
+			if (!apply_toggle(&client)) {
+				fprintf(stderr, "test-toplevel: cannot create the buffer\n");
+				return 1;
+			}
+			wl_display_flush(client.display);
+		}
+		if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+			if (wl_display_dispatch(client.display) < 0) {
+				break;
+			}
+		}
 	}
 
 	return 0;
