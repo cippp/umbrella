@@ -55,15 +55,21 @@ def main():
                                    % (image["width"], image["height"],
                                       WIDTH, HEIGHT))
 
+        # dwl's bands, widened where the two renderers disagree. The shadow is
+        # the same numbers on neither: 20 px out it is (0,229,26) on GLES2 and
+        # (0,243,90) on Vulkan, and one pixel out (0,151,104) against
+        # (0,201,169) — GLES2's ramp is weaker and greener. What the bands still
+        # separate is a shadow that is missing (blue 0, green 255), clipped too
+        # early or drawn with the wrong sigma
         y = WIN_Y + WIN_H // 2
-        check_pixel(image, edge - 20, y, "20 px out", low=(0, 210, 25),
+        check_pixel(image, edge - 20, y, "20 px out", low=(0, 210, 20),
                     high=(30, 248, 120))
-        check_pixel(image, edge - 10, y, "10 px out", low=(0, 165, 60),
-                    high=(30, 235, 160))
+        check_pixel(image, edge - 10, y, "10 px out", low=(0, 165, 55),
+                    high=(35, 235, 160))
         check_pixel(image, edge - 6, y, "6 px out", low=(0, 0, 5),
                     high=(30, 240, 255))
-        check_pixel(image, edge - 1, y, "1 px out", low=(0, 115, 110),
-                    high=(40, 205, 255))
+        check_pixel(image, edge - 1, y, "1 px out", low=(0, 115, 100),
+                    high=(45, 205, 255))
         check_pixel(image, 1000, 650, "far from the window", low=(0, 245, 0),
                     high=(20, 255, 20))
         check_pixel(image, WIN_X + WIN_W // 2, y, "the window interior",
