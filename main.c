@@ -80,8 +80,14 @@ struct output {
 	struct wm *wm;
 	struct wlr_output *wlr_output;
 	struct wlr_scene_output *scene_output;
-	// The wallpaper's node, replaced when a scenario changes the pattern
+	// The wallpaper's node, replaced when a scenario changes the pattern. It
+	// lives in a tree of its own, so that replacing it cannot change the order
+	// of the scene nodes — the cached blur below sits directly above this tree
+	struct wlr_scene_tree *background_tree;
 	struct wlr_scene_buffer *background;
+	// The cached blurred backdrop, dwl's `blur_layer`: one node per output, above
+	// the wallpaper and below every window
+	struct wlr_scene_optimized_blur *blur_cache;
 
 	struct wl_listener frame;
 	struct wl_listener commit;
@@ -201,6 +207,9 @@ struct wm {
 	// wallpaper shows it as if nothing had happened
 	struct wallpaper wallpaper;
 	bool wallpaper_set;
+	// Whether a window's blur samples the cached backdrop instead of re-blurring
+	// every frame (`blur_cache <0|1>`), which is dwl's default for a tiled window
+	bool blur_cache;
 };
 
 /* Destroys whatever exists, in the order wlroots wants: no listener may be left
@@ -492,8 +501,19 @@ static void add_output(struct wm *wm, struct wlr_output *wlr_output) {
 	// that measures a blur asks for the checker.
 	struct wlr_box box;
 	wlr_output_layout_get_box(wm->output_layout, wlr_output, &box);
-	if (wm->wallpaper_set) {
-		output->background = wallpaper_create(wm, &wm->scene->tree, &box);
+	output->background_tree = wlr_scene_tree_create(&wm->scene->tree);
+	if (output->background_tree != NULL) {
+		wlr_scene_node_lower_to_bottom(&output->background_tree->node);
+	}
+	if (wm->wallpaper_set && output->background_tree != NULL) {
+		output->background = wallpaper_create(wm, output->background_tree, &box);
+	}
+	if (wm->blur_cache) {
+		output->blur_cache = wlr_scene_optimized_blur_create(&wm->scene->tree,
+			box.width, box.height);
+		if (output->blur_cache != NULL) {
+			wlr_scene_node_set_position(&output->blur_cache->node, box.x, box.y);
+		}
 	}
 
 	// A headless output starts disabled, and a disabled output never asks for a
@@ -640,6 +660,10 @@ static void client_apply_effects(struct client *client) {
 		// Below the shadow, as in dwl: a blur that sampled the shadow would blur
 		// the window's own shadow into its backdrop
 		wlr_scene_node_lower_to_bottom(&client->blur->node);
+		// With the cache on, the window samples the cached backdrop; without it,
+		// the scene below it, frame by frame
+		wlr_scene_blur_set_should_only_blur_bottom_layer(client->blur,
+			wm->blur_cache);
 	}
 
 	// Above the blur (a frame that is part of the backdrop makes no sense) and
@@ -1307,6 +1331,20 @@ static void cmd_output_transform(struct control *control, int argc, char **argv,
 	control_reply_ok(control, argv[0]);
 }
 
+/* The cached backdrop is a picture of what is below it, so anything that changes
+ * what is below has to say so: dwl marks its `blur_layer` dirty from the same
+ * places (`mark_optimized_blur_dirty()`), and a cache nobody invalidates keeps
+ * showing a wallpaper that is gone.
+ */
+static void mark_blur_caches_dirty(struct wm *wm) {
+	struct output *output;
+	wl_list_for_each(output, &wm->outputs, link) {
+		if (output->blur_cache != NULL) {
+			wlr_scene_optimized_blur_mark_dirty(output->blur_cache);
+		}
+	}
+}
+
 /* Parses a #RRGGBB (the # is optional) into XRGB8888. */
 static bool parse_rgb(const char *text, uint32_t *out) {
 	const char *digits = text[0] == '#' ? text + 1 : text;
@@ -1372,13 +1410,17 @@ static void cmd_set_wallpaper(struct control *control, int argc, char **argv,
 		}
 		struct wlr_box box;
 		wlr_output_layout_get_box(wm->output_layout, output->wlr_output, &box);
-		output->background = wallpaper_create(wm, &wm->scene->tree, &box);
+		if (output->background_tree == NULL) {
+			continue;
+		}
+		output->background = wallpaper_create(wm, output->background_tree, &box);
 		if (output->background == NULL) {
 			control_reply_err(control, argv[0], "%s: the wallpaper was rejected",
 				output->wlr_output->name);
 			return;
 		}
 	}
+	mark_blur_caches_dirty(wm);
 
 	control_reply_ok(control, argv[0]);
 }
@@ -1407,6 +1449,78 @@ static void cmd_kill_wallpaper(struct control *control, int argc, char **argv,
 		if (output->background != NULL) {
 			wlr_scene_node_destroy(&output->background->node);
 			output->background = NULL;
+		}
+	}
+	mark_blur_caches_dirty(wm);
+
+	control_reply_ok(control, argv[0]);
+}
+
+/*
+ * blur_cache <0|1>
+ *
+ * Makes every window's blur sample the cached blurred backdrop instead of
+ * re-blurring the scene behind it every frame: the compositor keeps one
+ * `wlr_scene_optimized_blur` per output, above the wallpaper and below every
+ * window, exactly as dwl keeps a `blur_layer` per monitor and gives a tiled
+ * window's blur the bottom layer only. With 0 the node is destroyed, so a
+ * scenario that turns the cache off gets the path the other scenarios use.
+ *
+ * `should_only_blur_bottom_layer` is what asks the renderer for the cached
+ * image; the cache is a picture of what is below it, so `set_wallpaper` and
+ * `kill_wallpaper` mark it dirty.
+ */
+static void cmd_blur_cache(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 2 || (strcmp(argv[1], "0") != 0 && strcmp(argv[1], "1") != 0)) {
+		control_reply_err(control, argv[0], "usage: %s <0|1>", argv[0]);
+		return;
+	}
+	bool enable = strcmp(argv[1], "1") == 0;
+	if (enable == wm->blur_cache) {
+		control_reply_ok(control, argv[0]);
+		return;
+	}
+	wm->blur_cache = enable;
+
+	struct output *output;
+	wl_list_for_each(output, &wm->outputs, link) {
+		if (!enable) {
+			if (output->blur_cache != NULL) {
+				wlr_scene_node_destroy(&output->blur_cache->node);
+				output->blur_cache = NULL;
+			}
+			continue;
+		}
+
+		if (output->blur_cache != NULL) {
+			continue;
+		}
+		struct wlr_box box;
+		wlr_output_layout_get_box(wm->output_layout, output->wlr_output, &box);
+		output->blur_cache = wlr_scene_optimized_blur_create(&wm->scene->tree,
+			box.width, box.height);
+		if (output->blur_cache == NULL) {
+			control_reply_err(control, argv[0], "%s: no cached backdrop",
+				output->wlr_output->name);
+			return;
+		}
+		wlr_scene_node_set_position(&output->blur_cache->node, box.x, box.y);
+	}
+
+	// The cache is created last, so it lands above the windows that already
+	// exist: raising them in list order puts it back where it belongs (above
+	// the wallpaper, below every window) without disturbing their order
+	struct client *client;
+	wl_list_for_each(client, &wm->clients, link) {
+		if (enable) {
+			wlr_scene_node_raise_to_top(&client->group->node);
+		}
+		if (client->blur != NULL) {
+			wlr_scene_blur_set_should_only_blur_bottom_layer(client->blur,
+				enable);
 		}
 	}
 
@@ -1744,6 +1858,7 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "set_effects", cmd_set_effects, &wm);
 	control_add_command(wm.control, "set_wallpaper", cmd_set_wallpaper, &wm);
 	control_add_command(wm.control, "kill_wallpaper", cmd_kill_wallpaper, &wm);
+	control_add_command(wm.control, "blur_cache", cmd_blur_cache, &wm);
 	control_add_command(wm.control, "corner_radii", cmd_corner_radii, &wm);
 	control_add_command(wm.control, "output_transform", cmd_output_transform, &wm);
 	// The harness and the old scenarios say dump_framebuffer; a scenario written
