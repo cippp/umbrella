@@ -195,8 +195,12 @@ struct wm {
 	struct fx_corner_radii corner_radii;
 
 	// The backdrop under everything: solid green unless a scenario asks for the
-	// checker, which is what gives a blur something to actually blur
+	// checker, which is what gives a blur something to actually blur. Set to
+	// false by `kill_wallpaper`: no backdrop at all, which is the state a blur
+	// cache has to notice — the screen is black, and a cache that kept the old
+	// wallpaper shows it as if nothing had happened
 	struct wallpaper wallpaper;
+	bool wallpaper_set;
 };
 
 /* Destroys whatever exists, in the order wlroots wants: no listener may be left
@@ -488,7 +492,9 @@ static void add_output(struct wm *wm, struct wlr_output *wlr_output) {
 	// that measures a blur asks for the checker.
 	struct wlr_box box;
 	wlr_output_layout_get_box(wm->output_layout, wlr_output, &box);
-	output->background = wallpaper_create(wm, &wm->scene->tree, &box);
+	if (wm->wallpaper_set) {
+		output->background = wallpaper_create(wm, &wm->scene->tree, &box);
+	}
 
 	// A headless output starts disabled, and a disabled output never asks for a
 	// frame: enabling it is what makes the scene render at all.
@@ -1357,6 +1363,7 @@ static void cmd_set_wallpaper(struct control *control, int argc, char **argv,
 	}
 
 	wm->wallpaper = wallpaper;
+	wm->wallpaper_set = true;
 	struct output *output;
 	wl_list_for_each(output, &wm->outputs, link) {
 		if (output->background != NULL) {
@@ -1370,6 +1377,36 @@ static void cmd_set_wallpaper(struct control *control, int argc, char **argv,
 			control_reply_err(control, argv[0], "%s: the wallpaper was rejected",
 				output->wlr_output->name);
 			return;
+		}
+	}
+
+	control_reply_ok(control, argv[0]);
+}
+
+/*
+ * kill_wallpaper
+ *
+ * Removes the backdrop without replacing it, which is what a scenario needs to
+ * test a blur cache: the screen goes black, and a cache that kept the old
+ * wallpaper is a picture of a screen that no longer exists. dwl has the same
+ * command for the same reason — its wallpaper is a layer-shell client that can
+ * die, and a cached blur kept its colours.
+ */
+static void cmd_kill_wallpaper(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 1) {
+		control_reply_err(control, argv[0], "usage: %s", argv[0]);
+		return;
+	}
+
+	wm->wallpaper_set = false;
+	struct output *output;
+	wl_list_for_each(output, &wm->outputs, link) {
+		if (output->background != NULL) {
+			wlr_scene_node_destroy(&output->background->node);
+			output->background = NULL;
 		}
 	}
 
@@ -1610,6 +1647,7 @@ int main(int argc, char **argv) {
 	// Solid green, as the rect this replaced was: a scenario that wants a
 	// backdrop with something to blur asks for the checker
 	wm.wallpaper = (struct wallpaper){ .cell = 0, .a = 0x00ff00, .b = 0xffffff };
+	wm.wallpaper_set = true;
 
 	wm.display = wl_display_create();
 	if (wm.display == NULL) {
@@ -1705,6 +1743,7 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "add_output", cmd_add_output, &wm);
 	control_add_command(wm.control, "set_effects", cmd_set_effects, &wm);
 	control_add_command(wm.control, "set_wallpaper", cmd_set_wallpaper, &wm);
+	control_add_command(wm.control, "kill_wallpaper", cmd_kill_wallpaper, &wm);
 	control_add_command(wm.control, "corner_radii", cmd_corner_radii, &wm);
 	control_add_command(wm.control, "output_transform", cmd_output_transform, &wm);
 	// The harness and the old scenarios say dump_framebuffer; a scenario written
