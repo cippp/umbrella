@@ -15,6 +15,7 @@
  * channel library or to the commands registered on it.
  */
 #include <errno.h>
+#include <inttypes.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -88,6 +89,11 @@ struct output {
 	// The cached blurred backdrop, dwl's `blur_layer`: one node per output, above
 	// the wallpaper and below every window
 	struct wlr_scene_optimized_blur *blur_cache;
+
+	// The render timer of the last frame, for `perf`: it is read on the frame
+	// after the commit that filled it, because the GPU may still have been
+	// running when the commit returned
+	struct wlr_scene_timer render_timer;
 
 	struct wl_listener frame;
 	struct wl_listener commit;
@@ -176,6 +182,17 @@ struct wm {
 	int popup_count;
 	struct wl_list popup_watches;
 
+	// "perf": the samples of the workload in progress, one per frame, and the
+	// frame a `perf_frame` command is waiting for. Only recorded while sampling,
+	// so the normal path does not pay for the timer
+	bool perf_sampling;
+	// The first reading belongs to a frame from before the workload
+	bool perf_skip;
+	bool perf_pending;
+	struct wlr_output *perf_output;
+	int perf_sample_count;
+	int64_t perf_samples[4096];
+
 	// "settle" is answered at the next committed frame, not when it arrives
 	bool settle_pending;
 	struct wlr_output *settle_output;
@@ -253,8 +270,26 @@ static int env_int(const char *name, int fallback) {
 
 static void handle_output_frame(struct wl_listener *listener, void *data) {
 	struct output *output = wl_container_of(listener, output, frame);
+	struct wm *wm = output->wm;
 
-	if (!wlr_scene_output_commit(output->scene_output, NULL)) {
+	// The timer is read here, not right after the commit that filled it: the
+	// duration includes work the GPU may still have been doing when the commit
+	// returned, and it is ready by the next frame. dwl samples its render time
+	// the same way, so the two compositors' numbers mean the same thing
+	if (wm->perf_sampling) {
+		int64_t duration = wlr_scene_timer_get_duration_ns(&output->render_timer);
+		if (wm->perf_skip) {
+			wm->perf_skip = false;
+		} else if (duration > 0 && wm->perf_sample_count < 4096) {
+			wm->perf_samples[wm->perf_sample_count++] = duration;
+		}
+	}
+
+	struct wlr_scene_output_state_options options = {0};
+	if (wm->perf_sampling) {
+		options.timer = &output->render_timer;
+	}
+	if (!wlr_scene_output_commit(output->scene_output, &options)) {
 		return;
 	}
 
@@ -347,7 +382,8 @@ static void handle_output_commit(struct wl_listener *listener, void *data) {
 
 	bool settling = wm->settle_pending && output->wlr_output == wm->settle_output;
 	bool dumping = wm->dump_pending && output->wlr_output == wm->dump_output;
-	if (!settling && !dumping) {
+	bool timing = wm->perf_pending && output->wlr_output == wm->perf_output;
+	if (!settling && !dumping && !timing) {
 		return;
 	}
 	if (event->state == NULL ||
@@ -373,6 +409,13 @@ static void handle_output_commit(struct wl_listener *listener, void *data) {
 		wm->settle_pending = false;
 		wm->settle_output = NULL;
 		control_reply_ok(wm->control, "settle");
+		control_reply_send(wm->control);
+	}
+
+	if (timing) {
+		wm->perf_pending = false;
+		wm->perf_output = NULL;
+		control_reply_ok(wm->control, "perf_frame");
 		control_reply_send(wm->control);
 	}
 }
@@ -1457,6 +1500,110 @@ static void cmd_kill_wallpaper(struct control *control, int argc, char **argv,
 }
 
 /*
+ * perf_start
+ * perf_frame <x> <y> <width> <height>
+ * perf_stop <path>
+ *
+ * What one frame costs, measured rather than guessed. `perf_frame` damages the
+ * given rectangle, schedules a frame and answers at its commit; the render time
+ * of that frame is the one the renderer reports, GPU included, and it is read on
+ * the frame after it. `perf_start` begins recording, `perf_stop` writes the
+ * samples (nanoseconds, one per line) and answers with how many there are.
+ *
+ * The same three commands as dwl's control channel, because a number is only
+ * comparable with another when the thing being timed is the same: a scenario
+ * here and a scenario there measure the renderer, not their own harness.
+ */
+static void cmd_perf_start(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 1) {
+		control_reply_err(control, argv[0], "usage: %s", argv[0]);
+		return;
+	}
+
+	wm->perf_sample_count = 0;
+	wm->perf_skip = true;
+	wm->perf_sampling = true;
+	struct output *output;
+	wl_list_for_each(output, &wm->outputs, link) {
+		output->render_timer = (struct wlr_scene_timer){0};
+	}
+
+	control_reply_ok(control, argv[0]);
+}
+
+static void cmd_perf_frame(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 5) {
+		control_reply_err(control, argv[0],
+			"usage: %s <x> <y> <width> <height>", argv[0]);
+		return;
+	}
+	if (wm->perf_pending) {
+		control_reply_err(control, argv[0], "a frame is already pending");
+		return;
+	}
+	if (wl_list_empty(&wm->outputs)) {
+		control_reply_err(control, argv[0], "no output");
+		return;
+	}
+
+	int x = atoi(argv[1]);
+	int y = atoi(argv[2]);
+	int width = atoi(argv[3]);
+	int height = atoi(argv[4]);
+	if (width <= 0 || height <= 0) {
+		control_reply_err(control, argv[0], "the rectangle has to have an area");
+		return;
+	}
+
+	struct output *output = wl_container_of(wm->outputs.next, output, link);
+	pixman_region32_t damage;
+	pixman_region32_init_rect(&damage, x, y, width, height);
+	wlr_scene_output_damage(output->scene_output, &damage);
+	pixman_region32_fini(&damage);
+
+	wm->perf_output = output->wlr_output;
+	wm->perf_pending = true;
+	// Answered at the commit of the frame, by handle_output_commit()
+	wlr_output_schedule_frame(output->wlr_output);
+}
+
+static void cmd_perf_stop(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 2) {
+		control_reply_err(control, argv[0], "usage: %s <path>", argv[0]);
+		return;
+	}
+
+	wm->perf_sampling = false;
+	struct output *output;
+	wl_list_for_each(output, &wm->outputs, link) {
+		wlr_scene_timer_finish(&output->render_timer);
+		output->render_timer = (struct wlr_scene_timer){0};
+	}
+
+	FILE *file = fopen(argv[1], "w");
+	if (file == NULL) {
+		control_reply_err(control, argv[0], "%s: %s", argv[1], strerror(errno));
+		return;
+	}
+	for (int i = 0; i < wm->perf_sample_count; i++) {
+		fprintf(file, "%" PRId64 "\n", wm->perf_samples[i]);
+	}
+	fclose(file);
+
+	control_reply(control, "%s: %d samples\n", argv[0], wm->perf_sample_count);
+	control_reply_ok(control, argv[0]);
+}
+
+/*
  * blur_cache <0|1>
  *
  * Makes every window's blur sample the cached blurred backdrop instead of
@@ -1859,6 +2006,9 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "set_wallpaper", cmd_set_wallpaper, &wm);
 	control_add_command(wm.control, "kill_wallpaper", cmd_kill_wallpaper, &wm);
 	control_add_command(wm.control, "blur_cache", cmd_blur_cache, &wm);
+	control_add_command(wm.control, "perf_start", cmd_perf_start, &wm);
+	control_add_command(wm.control, "perf_frame", cmd_perf_frame, &wm);
+	control_add_command(wm.control, "perf_stop", cmd_perf_stop, &wm);
 	control_add_command(wm.control, "corner_radii", cmd_corner_radii, &wm);
 	control_add_command(wm.control, "output_transform", cmd_output_transform, &wm);
 	// The harness and the old scenarios say dump_framebuffer; a scenario written
