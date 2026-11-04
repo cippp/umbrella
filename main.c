@@ -151,7 +151,11 @@ struct wm {
 	int blur_passes;
 	int blur_radius;
 	float shadow_sigma;
-	int corner_radius;
+	// Per corner, like the renderer takes them: `set_effects radius N` sets all
+	// four, `corner_radii` sets them apart. The scenario that rotates the output
+	// needs one corner rounded and three square, because a symmetric shape would
+	// not show a corner mapped to the wrong place.
+	struct fx_corner_radii corner_radii;
 };
 
 /* Destroys whatever exists, in the order wlroots wants: no listener may be left
@@ -400,8 +404,20 @@ static void handle_new_output(struct wl_listener *listener, void *data) {
 
 static void set_corner_radii(struct wlr_scene_buffer *buffer, int sx, int sy,
 		void *data) {
-	int radius = *(const int *)data;
-	wlr_scene_buffer_set_corner_radii(buffer, corner_radii_all(radius));
+	wlr_scene_buffer_set_corner_radii(buffer, *(const struct fx_corner_radii *)data);
+}
+
+static bool corner_radii_is_empty(struct fx_corner_radii radii) {
+	return radii.top_left == 0 && radii.top_right == 0 &&
+		radii.bottom_right == 0 && radii.bottom_left == 0;
+}
+
+/* The frame's radii are the window's, one border width further out, so the ring
+ * has the same width around every arc. */
+static struct fx_corner_radii corner_radii_grow(struct fx_corner_radii radii,
+		int grow) {
+	return corner_radii_new(radii.top_left + grow, radii.top_right + grow,
+		radii.bottom_right + grow, radii.bottom_left + grow);
 }
 
 /* Destroys the effect nodes of a client. "The effect is off" means the nodes are
@@ -473,9 +489,11 @@ static void client_apply_effects(struct client *client) {
 		// at the window and gone at the node's edge. dwl places its shadow the
 		// same way, which is what lets one scenario's numbers mean something on
 		// both.
+		// The shadow takes one radius for its four corners, so a window whose
+		// corners differ gets the top-left one, the only one the API can hold
 		int sigma = (int)(wm->shadow_sigma + 0.5f);
 		client->shadow = wlr_scene_shadow_create(&wm->scene->tree,
-			width + 2 * sigma, height + 2 * sigma, wm->corner_radius,
+			width + 2 * sigma, height + 2 * sigma, wm->corner_radii.top_left,
 			wm->shadow_sigma, SHADOW_COLOR);
 		if (client->shadow != NULL) {
 			// It belongs to the window's group, behind everything else in it
@@ -492,8 +510,7 @@ static void client_apply_effects(struct client *client) {
 	// below the window, which is raised last.
 	const float *border_color = client->id == wm->focused ? BORDER_FOCUSED
 		: BORDER_UNFOCUSED;
-	int radius = wm->corner_radius > 0 ? wm->corner_radius : 0;
-	if (radius > 0) {
+	if (!corner_radii_is_empty(wm->corner_radii)) {
 		// One rect the size of the window and its border, with the window's own
 		// rounded rect cut out of it: the interior is a hole, not a plate, so a
 		// translucent window does not show the border through itself. The outer
@@ -505,10 +522,11 @@ static void client_apply_effects(struct client *client) {
 		if (ring != NULL) {
 			wlr_scene_node_set_position(&ring->node, -BORDER_WIDTH,
 				-BORDER_WIDTH);
-			wlr_scene_rect_set_corner_radius(ring, radius + BORDER_WIDTH);
+			wlr_scene_rect_set_corner_radii(ring,
+				corner_radii_grow(wm->corner_radii, BORDER_WIDTH));
 			wlr_scene_rect_set_clipped_region(ring, (struct clipped_region) {
 				.area = { BORDER_WIDTH, BORDER_WIDTH, width, height },
-				.corners = corner_radii_all(radius),
+				.corners = wm->corner_radii,
 			});
 			client->border[client->border_count++] = ring;
 		}
@@ -532,7 +550,7 @@ static void client_apply_effects(struct client *client) {
 	}
 
 	wlr_scene_node_for_each_buffer(&client->scene_tree->node, set_corner_radii,
-		&wm->corner_radius);
+		&wm->corner_radii);
 
 	// The window is created before the effects, so it has to stay on top
 	wlr_scene_node_raise_to_top(&client->scene_tree->node);
@@ -790,6 +808,101 @@ static void cmd_wait_mapped(struct control *control, int argc, char **argv,
 	// Answered at the map, by handle_client_map()
 }
 
+/* The window's corners separately: `corner_radii <tl> <tr> <br> <bl>`. With all
+ * four equal (every real window) `set_effects radius` is enough; a scenario that
+ * rotates the output needs them different, since a shape with four equal corners
+ * looks the same whichever way a corner is mapped. */
+static void cmd_corner_radii(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 5) {
+		control_reply_err(control, argv[0], "usage: %s <tl> <tr> <br> <bl>",
+			argv[0]);
+		return;
+	}
+	for (int i = 1; i < 5; i++) {
+		if (atoi(argv[i]) < 0) {
+			control_reply_err(control, argv[0], "a radius cannot be negative");
+			return;
+		}
+	}
+
+	wm->corner_radii = corner_radii_new(atoi(argv[1]), atoi(argv[2]),
+		atoi(argv[3]), atoi(argv[4]));
+	struct client *client;
+	wl_list_for_each(client, &wm->clients, link) {
+		client_apply_effects(client);
+	}
+
+	control_reply_ok(control, argv[0]);
+}
+
+/* Rotates every output. The scene is not touched: the renderer maps scene
+ * coordinates into the rotated buffer, and with them the corner radii. */
+static bool transform_from_name(const char *name, enum wl_output_transform *out) {
+	static const struct {
+		const char *name;
+		enum wl_output_transform transform;
+	} names[] = {
+		{"normal", WL_OUTPUT_TRANSFORM_NORMAL},
+		{"90", WL_OUTPUT_TRANSFORM_90},
+		{"180", WL_OUTPUT_TRANSFORM_180},
+		{"270", WL_OUTPUT_TRANSFORM_270},
+		{"flipped", WL_OUTPUT_TRANSFORM_FLIPPED},
+		{"flipped-90", WL_OUTPUT_TRANSFORM_FLIPPED_90},
+		{"flipped-180", WL_OUTPUT_TRANSFORM_FLIPPED_180},
+		{"flipped-270", WL_OUTPUT_TRANSFORM_FLIPPED_270},
+	};
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		if (strcmp(names[i].name, name) == 0) {
+			*out = names[i].transform;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void cmd_output_transform(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+	enum wl_output_transform transform;
+
+	if (argc != 2) {
+		control_reply_err(control, argv[0],
+			"usage: output_transform <normal|90|180|270|flipped[-90|-180|-270]>");
+		return;
+	}
+	if (!transform_from_name(argv[1], &transform)) {
+		control_reply_err(control, argv[0], "no transform %s", argv[1]);
+		return;
+	}
+
+	struct output *output;
+	wl_list_for_each(output, &wm->outputs, link) {
+		struct wlr_output_state state;
+		wlr_output_state_init(&state);
+		wlr_output_state_set_transform(&state, transform);
+		if (!wlr_output_commit_state(output->wlr_output, &state)) {
+			wlr_output_state_finish(&state);
+			control_reply_err(control, argv[0], "%s: the transform was rejected",
+				output->wlr_output->name);
+			return;
+		}
+		wlr_output_state_finish(&state);
+
+		// The next frame is drawn from scratch: the transform changes every
+		// coordinate in the buffer, so nothing of the last one survives
+		pixman_region32_t whole;
+		pixman_region32_init_rect(&whole, 0, 0, output->wlr_output->width,
+			output->wlr_output->height);
+		wlr_scene_output_damage(output->scene_output, &whole);
+		pixman_region32_fini(&whole);
+	}
+
+	control_reply_ok(control, argv[0]);
+}
+
 /* Gives the focus to a client: its border turns blue, it goes to the top of the
  * stack, and every other border turns grey. 0 drops the focus entirely. */
 static void cmd_focus(struct control *control, int argc, char **argv, void *data) {
@@ -914,7 +1027,7 @@ static void cmd_set_effects(struct control *control, int argc, char **argv,
 		// so the sentinel has to be last
 		control_reply(control, "blur %d %d\nshadow %g\nradius %d\n",
 			wm->blur_passes, wm->blur_radius, (double)wm->shadow_sigma,
-			wm->corner_radius);
+			wm->corner_radii.top_left);
 		control_reply_ok(control, argv[0]);
 		return;
 	}
@@ -929,7 +1042,7 @@ static void cmd_set_effects(struct control *control, int argc, char **argv,
 			wm->shadow_sigma = (float)atof(argv[i + 1]);
 			i += 2;
 		} else if (strcmp(key, "radius") == 0 && i + 1 < argc) {
-			wm->corner_radius = atoi(argv[i + 1]);
+			wm->corner_radii = corner_radii_all(atoi(argv[i + 1]));
 			i += 2;
 		} else {
 			control_reply_err(control, argv[0],
@@ -1079,6 +1192,8 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "wait_mapped", cmd_wait_mapped, &wm);
 	control_add_command(wm.control, "add_output", cmd_add_output, &wm);
 	control_add_command(wm.control, "set_effects", cmd_set_effects, &wm);
+	control_add_command(wm.control, "corner_radii", cmd_corner_radii, &wm);
+	control_add_command(wm.control, "output_transform", cmd_output_transform, &wm);
 	// The harness and the old scenarios say dump_framebuffer; a scenario written
 	// for this project should not have to
 	control_add_command(wm.control, "dump_framebuffer", cmd_dump, &wm);
