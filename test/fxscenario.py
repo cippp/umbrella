@@ -7,7 +7,7 @@ synchronous: a command answers when it has been applied, and a dump answers at
 the commit of the frame it captured, so there is no sleep anywhere.
 
 The steps are the ones a dwl scenario uses (`spawn_client`, `move`, `focus`,
-`set_effects`, `dump`); what a compositor does not have, it does not pretend to
+`set_effects`, `set_wallpaper`, `dump`); what a compositor does not have, it does not pretend to
 have — a dwl scenario that floats or resizes a window omits those steps here
 because every window of fx-test is floating at the size its buffer has.
 """
@@ -314,6 +314,65 @@ def region_mean_difference(a, b, rect):
         total += sum(abs(p - q) for p, q in zip(here, there))
         count += len(here)
     return total / count if count else 0.0
+
+
+def region_stats(image, rect):
+    """The per-channel numbers that describe what is inside a rectangle: the
+    mean (which colour is there), the standard deviation (how much it varies
+    from pixel to pixel) and the peak-to-peak range. A blur of a checkerboard is
+    a region with a mean between the two colours, a small deviation and a small
+    range; a stale or missing blur keeps the cells, and one Kawase pass instead
+    of three leaves a wider spread. dwl's harness asserts on exactly these."""
+    count = 0
+    sums = [0.0, 0.0, 0.0]
+    squares = [0.0, 0.0, 0.0]
+    low = [255, 255, 255]
+    high = [0, 0, 0]
+    for _, _, colour in region_pixels(image, rect):
+        count += 1
+        for i in range(3):
+            value = colour[i]
+            sums[i] += value
+            squares[i] += value * value
+            low[i] = min(low[i], value)
+            high[i] = max(high[i], value)
+    if count == 0:
+        raise ScenarioError("the rectangle %s is empty" % (rect,))
+    means = [s / count for s in sums]
+    stds = [max(0.0, squares[i] / count - means[i] * means[i]) ** 0.5
+            for i in range(3)]
+    return {
+        "mean": means,
+        "std": stds,
+        "range": [high[i] - low[i] for i in range(3)],
+    }
+
+
+def check_region_stats(image, rect, label, mean_min=None, mean_max=None,
+                       std_max=None, range_max=None):
+    """What the pixels inside a rectangle are made of, not what they were:
+    dwl's `region_stats`. The limits describe the effect (a blur has a mean
+    between the pattern's colours and a small spread) rather than a golden image,
+    so they survive a driver change that shifts the output by a few LSB."""
+    stats = region_stats(image, rect)
+    problems = []
+    for channel, name in enumerate("rgb"):
+        if mean_min is not None and stats["mean"][channel] < mean_min[channel]:
+            problems.append("mean %s %.1f below %.1f"
+                            % (name, stats["mean"][channel], mean_min[channel]))
+        if mean_max is not None and stats["mean"][channel] > mean_max[channel]:
+            problems.append("mean %s %.1f above %.1f"
+                            % (name, stats["mean"][channel], mean_max[channel]))
+        if std_max is not None and stats["std"][channel] > std_max[channel]:
+            problems.append("std %s %.1f above %.1f"
+                            % (name, stats["std"][channel], std_max[channel]))
+        if range_max is not None and stats["range"][channel] > range_max[channel]:
+            problems.append("range %s %d above %d"
+                            % (name, stats["range"][channel], range_max[channel]))
+    if problems:
+        raise ScenarioError("%s: inside %s: %s" % (label, rect,
+                                                    "; ".join(problems)))
+    return stats
 
 
 def check_region_differs(a, b, rect, label, minimum=1.0):
