@@ -8,7 +8,14 @@
  *   test-toplevel [--size WxH] [--color RRGGBB[AA]] [--toggle RRGGBB[AA]]
  *                 [--popup [--popup-toggle] [--popup-outside]
  *                  [--popup-color RRGGBB[AA]] [--popup-size WxH]]
+ *                 [--layer-shell [--anchor EDGE] [--margin N] [--layer L]]
  *
+ * `--layer-shell` makes it a layer-shell surface instead of a toplevel: a
+ * notification or a panel, not a window. `--anchor top-right --margin 24
+ * --layer overlay` is a notification like dunst, which is what dwl's
+ * layer_shell_blur scenario draws; the surface takes the size it was asked for,
+ * with no exclusive zone (it does not move anything else).
+
  * The colour takes an alpha as a second half (`10101080`, the same value dwl's
  * scenarios use), and then the buffer is ARGB8888 instead of XRGB8888: a
  * translucent window is what makes the compositor blend, and a scenario that
@@ -46,6 +53,7 @@
 #include <wayland-client-core.h>
 #include <wayland-client-protocol.h>
 
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
 #define DEFAULT_WIDTH 200
@@ -65,10 +73,18 @@ struct client {
 	struct wl_compositor *compositor;
 	struct wl_shm *shm;
 	struct xdg_wm_base *wm_base;
+	struct zwlr_layer_shell_v1 *layer_shell;
 	struct wl_surface *surface;
 	struct xdg_surface *xdg_surface;
 	struct xdg_toplevel *toplevel;
 	bool configured;
+
+	// A layer-shell surface instead of a toplevel, with where it goes
+	bool use_layer_shell;
+	struct zwlr_layer_surface_v1 *layer_surface;
+	uint32_t anchor;
+	int margin;
+	uint32_t layer;
 
 	int width;
 	int height;
@@ -151,6 +167,32 @@ static void handle_toplevel_wm_capabilities(void *data,
 		struct xdg_toplevel *toplevel, struct wl_array *capabilities) {
 }
 
+/* The layer surface is configured like an xdg one, except that the size is the
+ * one that was asked for (a layer surface that asks for a size gets it back). */
+static void handle_layer_surface_configure(void *data,
+		struct zwlr_layer_surface_v1 *layer_surface, uint32_t serial,
+		uint32_t width, uint32_t height) {
+	struct client *client = data;
+
+	zwlr_layer_surface_v1_ack_configure(layer_surface, serial);
+	if (width > 0 && height > 0) {
+		client->width = (int)width;
+		client->height = (int)height;
+	}
+	client->configured = true;
+}
+
+static void handle_layer_surface_closed(void *data,
+		struct zwlr_layer_surface_v1 *layer_surface) {
+	(void)data;
+	(void)layer_surface;
+}
+
+static const struct zwlr_layer_surface_v1_listener layer_surface_listener = {
+	.configure = handle_layer_surface_configure,
+	.closed = handle_layer_surface_closed,
+};
+
 static const struct xdg_toplevel_listener toplevel_listener = {
 	.configure = handle_toplevel_configure,
 	.close = handle_toplevel_close,
@@ -229,6 +271,11 @@ static void handle_global(void *data, struct wl_registry *registry, uint32_t nam
 		client->wm_base = wl_registry_bind(registry, name,
 			&xdg_wm_base_interface, 1);
 		xdg_wm_base_add_listener(client->wm_base, &wm_base_listener, client);
+	} else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
+		// 4 is where keyboard_interactivity comes from, which is the last
+		// version this client asks a question of
+		client->layer_shell = wl_registry_bind(registry, name,
+			&zwlr_layer_shell_v1_interface, version < 4 ? version : 4);
 	}
 }
 
@@ -254,6 +301,50 @@ static bool parse_size(const char *value, int *width, int *height) {
 	}
 	*width = (int)w;
 	*height = (int)h;
+	return true;
+}
+
+/* The same names dwl's test_window takes, so a ported scenario's arguments are
+ * the dwl file's arguments */
+static bool parse_anchor(const char *value, uint32_t *anchor) {
+	if (strcmp(value, "top-left") == 0) {
+		*anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
+			| ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
+	} else if (strcmp(value, "top-right") == 0) {
+		*anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
+			| ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+	} else if (strcmp(value, "bottom-left") == 0) {
+		*anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM
+			| ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
+	} else if (strcmp(value, "bottom-right") == 0) {
+		*anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM
+			| ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+	} else if (strcmp(value, "top") == 0) {
+		*anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP;
+	} else if (strcmp(value, "bottom") == 0) {
+		*anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
+	} else if (strcmp(value, "left") == 0) {
+		*anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
+	} else if (strcmp(value, "right") == 0) {
+		*anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+	} else {
+		return false;
+	}
+	return true;
+}
+
+static bool parse_layer(const char *value, uint32_t *layer) {
+	if (strcmp(value, "background") == 0) {
+		*layer = ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND;
+	} else if (strcmp(value, "bottom") == 0) {
+		*layer = ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
+	} else if (strcmp(value, "top") == 0) {
+		*layer = ZWLR_LAYER_SHELL_V1_LAYER_TOP;
+	} else if (strcmp(value, "overlay") == 0) {
+		*layer = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+	} else {
+		return false;
+	}
 	return true;
 }
 
@@ -437,6 +528,9 @@ int main(int argc, char **argv) {
 		.popup_width = DEFAULT_POPUP_WIDTH,
 		.popup_height = DEFAULT_POPUP_HEIGHT,
 		.popup_color = DEFAULT_POPUP_COLOR,
+		.anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
+			| ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT,
+		.layer = ZWLR_LAYER_SHELL_V1_LAYER_TOP,
 	};
 
 	for (int i = 1; i < argc; i++) {
@@ -474,6 +568,27 @@ int main(int argc, char **argv) {
 					" RRGGBBAA\n");
 				return 1;
 			}
+		} else if (strcmp(argv[i], "--layer-shell") == 0) {
+			client.use_layer_shell = true;
+		} else if (strcmp(argv[i], "--anchor") == 0 && i + 1 < argc) {
+			if (!parse_anchor(argv[++i], &client.anchor)) {
+				fprintf(stderr, "test-toplevel: --anchor wants top-left|top-right|"
+					"bottom-left|bottom-right|top|bottom|left|right\n");
+				return 1;
+			}
+		} else if (strcmp(argv[i], "--margin") == 0 && i + 1 < argc) {
+			client.margin = atoi(argv[++i]);
+			if (client.margin < 0) {
+				fprintf(stderr, "test-toplevel: --margin wants a non-negative"
+					" number\n");
+				return 1;
+			}
+		} else if (strcmp(argv[i], "--layer") == 0 && i + 1 < argc) {
+			if (!parse_layer(argv[++i], &client.layer)) {
+				fprintf(stderr, "test-toplevel: --layer wants background|bottom|"
+					"top|overlay\n");
+				return 1;
+			}
 		} else if (strcmp(argv[i], "--popup-size") == 0 && i + 1 < argc) {
 			if (!parse_size(argv[++i], &client.popup_width,
 					&client.popup_height)) {
@@ -484,7 +599,8 @@ int main(int argc, char **argv) {
 			fprintf(stderr, "usage: %s [--size WxH] [--color RRGGBB[AA]]"
 				" [--toggle RRGGBB[AA]] [--popup [--popup-toggle]"
 				" [--popup-outside] [--popup-color RRGGBB[AA]]"
-				" [--popup-size WxH]]\n", argv[0]);
+				" [--popup-size WxH]] [--layer-shell [--anchor EDGE]"
+				" [--margin N] [--layer L]]\n", argv[0]);
 			return 1;
 		}
 	}
@@ -503,20 +619,49 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "test-toplevel: no wl_compositor, wl_shm or xdg_wm_base\n");
 		return 1;
 	}
+	if (client.use_layer_shell && client.layer_shell == NULL) {
+		fprintf(stderr, "test-toplevel: no zwlr_layer_shell_v1\n");
+		return 1;
+	}
 
 	client.surface = wl_compositor_create_surface(client.compositor);
-	client.xdg_surface = xdg_wm_base_get_xdg_surface(client.wm_base,
-		client.surface);
-	xdg_surface_add_listener(client.xdg_surface, &xdg_surface_listener, &client);
-	client.toplevel = xdg_surface_get_toplevel(client.xdg_surface);
-	xdg_toplevel_add_listener(client.toplevel, &toplevel_listener, &client);
-	xdg_toplevel_set_title(client.toplevel, "test window");
-	xdg_toplevel_set_app_id(client.toplevel, "fx-test-toplevel");
+	if (client.use_layer_shell) {
+		// A notification or a panel: the surface is placed by the compositor
+		// from the anchor and the margin, and its size is the one asked for
+		client.layer_surface = zwlr_layer_shell_v1_get_layer_surface(
+			client.layer_shell, client.surface, NULL, client.layer,
+			"test-toplevel");
+		zwlr_layer_surface_v1_add_listener(client.layer_surface,
+			&layer_surface_listener, &client);
+		zwlr_layer_surface_v1_set_size(client.layer_surface, client.width,
+			client.height);
+		// Anchoring on every side would contradict the size, and the
+		// compositor would reconfigure in a loop
+		zwlr_layer_surface_v1_set_anchor(client.layer_surface, client.anchor);
+		zwlr_layer_surface_v1_set_margin(client.layer_surface, client.margin,
+			client.margin, client.margin, client.margin);
+		zwlr_layer_surface_v1_set_exclusive_zone(client.layer_surface, -1);
+		zwlr_layer_surface_v1_set_keyboard_interactivity(client.layer_surface,
+			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
 
-	wl_surface_commit(client.surface);
+		// The first commit has no buffer: it is what gets the configure, and
+		// the protocol wants one before the first buffer
+		wl_surface_commit(client.surface);
+	} else {
+		client.xdg_surface = xdg_wm_base_get_xdg_surface(client.wm_base,
+			client.surface);
+		xdg_surface_add_listener(client.xdg_surface, &xdg_surface_listener,
+			&client);
+		client.toplevel = xdg_surface_get_toplevel(client.xdg_surface);
+		xdg_toplevel_add_listener(client.toplevel, &toplevel_listener, &client);
+		xdg_toplevel_set_title(client.toplevel, "test window");
+		xdg_toplevel_set_app_id(client.toplevel, "fx-test-toplevel");
+
+		wl_surface_commit(client.surface);
+	}
 
 	// The first commit has no buffer yet: it is what gets the configure. The
-	// second one maps the window.
+	// second one maps the surface.
 	while (!client.configured) {
 		if (wl_display_dispatch(client.display) < 0) {
 			fprintf(stderr, "test-toplevel: the compositor went away\n");
@@ -532,7 +677,7 @@ int main(int argc, char **argv) {
 	printf("test-toplevel: mapped %dx%d\n", client.width, client.height);
 	fflush(stdout);
 
-	if (client.has_popup) {
+	if (client.has_popup && !client.use_layer_shell) {
 		// Only after the window has a buffer, and after the compositor has seen
 		// it: a popup needs a mapped parent, and the commit that maps it is still
 		// in flight at this point

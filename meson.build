@@ -52,6 +52,33 @@ xdg_shell_private_code = custom_target(
 	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+# wlr-layer-shell is not an upstream wayland-protocols protocol: it lives in
+# wlroots, and this checkout has its XML (the copy dwl builds its client from is
+# the same file). Both sides are generated here: the client side like xdg-shell's
+# above, and the server header because wlroots' own `wlr/types/
+# wlr_layer_shell_v1.h` includes it, and the headers of an uninstalled wlroots
+# are only reachable through its pkg-config flags, which do not name the
+# directory its build puts that header in.
+layer_shell_xml = files('protocols/wlr-layer-shell-unstable-v1.xml')
+layer_shell_server_header = custom_target(
+	'wlr-layer-shell-server-header',
+	input: layer_shell_xml,
+	output: 'wlr-layer-shell-unstable-v1-protocol.h',
+	command: [wayland_scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+layer_shell_client_header = custom_target(
+	'wlr-layer-shell-client-header',
+	input: layer_shell_xml,
+	output: 'wlr-layer-shell-unstable-v1-client-protocol.h',
+	command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+layer_shell_private_code = custom_target(
+	'wlr-layer-shell-private-code',
+	input: layer_shell_xml,
+	output: 'wlr-layer-shell-unstable-v1-protocol.c',
+	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
 # The control channel is built and tested before there is a compositor to run
 # it in: it only needs wayland-server, and the test talks to it over its socket
 # (docs/plan-fx-test.md F2).
@@ -60,6 +87,7 @@ subdir('lib/control')
 fx_test_exe = executable(
 	'fx-test',
 	'main.c',
+	layer_shell_server_header,
 	dependencies: [control_dep, pixman_dep],
 )
 
@@ -69,6 +97,8 @@ test_toplevel = executable(
 		'test/test_toplevel.c',
 		xdg_shell_client_header,
 		xdg_shell_private_code,
+		layer_shell_client_header,
+		layer_shell_private_code,
 	],
 	dependencies: wayland_client_dep,
 )

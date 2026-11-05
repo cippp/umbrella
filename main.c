@@ -1,8 +1,9 @@
 /*
  * The minimal compositor of the test project: a scene, one headless output and
- * a seat. No tiling, no layer shell, no keybindings — the window manager in this
- * project is the test, and the code a scenario exercises should be the effects,
- * not the tiling.
+ * a seat. No tiling, no keybindings — the window manager in this project is the
+ * test, and the code a scenario exercises should be the effects, not the tiling.
+ * Layer shell exists for one reason: dwl's scenarios draw a notification or a
+ * panel as a layer surface, and the blur behind it is an effect of its own.
  *
  * Configuration, all by environment, so a scenario can start it without a
  * config file:
@@ -33,6 +34,7 @@
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_layer_shell_v1.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_seat.h>
@@ -161,6 +163,13 @@ struct wm {
 
 	struct wl_listener new_toplevel;
 	bool new_toplevel_added;
+	struct wl_listener new_layer_surface;
+	bool new_layer_surface_added;
+	// One tree per layer of the protocol, so a surface is drawn where dwl draws
+	// it: the background and the bottom below the windows, the top and the
+	// overlay above them
+	struct wlr_scene_tree *layer_trees[ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY + 1];
+	struct wl_list layer_surfaces; // struct layer_surface.link
 	struct wl_list clients;
 	int next_client_id;
 	// The client id that has the focus, 0 for none
@@ -237,6 +246,9 @@ static void wm_fini(struct wm *wm) {
 	}
 	if (wm->new_toplevel_added) {
 		wl_list_remove(&wm->new_toplevel.link);
+	}
+	if (wm->new_layer_surface_added) {
+		wl_list_remove(&wm->new_layer_surface.link);
 	}
 	control_destroy(wm->control);
 	if (wm->backend != NULL) {
@@ -1071,6 +1083,266 @@ static void handle_new_toplevel(struct wl_listener *listener, void *data) {
 	control_reply_send(wm->control);
 }
 
+/*
+ * Layer surfaces: a notification or a panel, which dwl's scenarios draw as one
+ * (layer_shell_blur, layer_shell_panel). It is not a client: nothing focuses,
+ * moves or decorates it, and the only effect it takes is the blur of the
+ * backdrop behind it.
+ */
+struct layer_surface {
+	struct wm *wm;
+	int id;
+	struct wlr_layer_surface_v1 *layer_surface;
+	// The tree the compositor positions from the anchor, the margin and the
+	// output: the protocol says where the surface goes, this is the node that
+	// follows it
+	struct wlr_scene_layer_surface_v1 *scene_layer;
+	// The blur of the backdrop, a child of the same tree and below the
+	// surface's own content, so a translucent notification samples what is
+	// behind it
+	struct wlr_scene_blur *blur;
+	bool mapped;
+	struct wl_listener commit;
+	struct wl_listener map;
+	struct wl_listener destroy;
+	struct wl_list link; // wm.layer_surfaces
+};
+
+static struct layer_surface *find_layer_surface(struct wm *wm, int id) {
+	struct layer_surface *layer_surface;
+	wl_list_for_each(layer_surface, &wm->layer_surfaces, link) {
+		if (layer_surface->id == id) {
+			return layer_surface;
+		}
+	}
+	return NULL;
+}
+
+/* The scene draws in insertion order, and the layer trees are created before
+ * the windows: a surface in the top or the overlay layer has to be over them,
+ * so its tree is raised when it is used. The overlay is raised last, which is
+ * what its name promises. */
+static void layer_tree_raise(struct wm *wm, uint32_t layer) {
+	if (layer < ZWLR_LAYER_SHELL_V1_LAYER_TOP) {
+		return;
+	}
+	wlr_scene_node_raise_to_top(&wm->layer_trees[ZWLR_LAYER_SHELL_V1_LAYER_TOP]->node);
+	wlr_scene_node_raise_to_top(
+		&wm->layer_trees[ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY]->node);
+}
+
+/* The blur is sized from the surface, and the surface has no size before its
+ * first configure */
+static void layer_surface_update_blur(struct layer_surface *layer_surface) {
+	if (layer_surface->blur == NULL) {
+		return;
+	}
+	int width = layer_surface->layer_surface->surface->current.width;
+	int height = layer_surface->layer_surface->surface->current.height;
+	if (width <= 0 || height <= 0) {
+		return;
+	}
+	wlr_scene_blur_set_size(layer_surface->blur, width, height);
+}
+
+/* Called whenever the effects change: a layer surface gets a blur only while
+ * the blur is on, and only in the layers dwl gives one to (the top and the
+ * overlay: a background layer surface is behind the wallpaper, so there is
+ * nothing under it to sample). */
+static void layer_surface_apply_effects(struct layer_surface *layer_surface) {
+	struct wm *wm = layer_surface->wm;
+	bool wanted = wm->blur_passes > 0 && wm->blur_radius > 0
+		&& layer_surface->layer_surface->pending.layer
+			>= ZWLR_LAYER_SHELL_V1_LAYER_TOP;
+
+	if (!wanted) {
+		if (layer_surface->blur != NULL) {
+			wlr_scene_node_destroy(&layer_surface->blur->node);
+			layer_surface->blur = NULL;
+		}
+		return;
+	}
+
+	if (layer_surface->blur == NULL) {
+		layer_surface->blur = wlr_scene_blur_create(
+			layer_surface->scene_layer->tree, 0, 0);
+		if (layer_surface->blur == NULL) {
+			return;
+		}
+		// Below the surface's own content, which the scene created first
+		wlr_scene_node_lower_to_bottom(&layer_surface->blur->node);
+	}
+	wlr_scene_blur_set_should_only_blur_bottom_layer(layer_surface->blur,
+		wm->blur_cache);
+	layer_surface_update_blur(layer_surface);
+}
+
+/* Where a layer surface goes: wlroots positions the scene tree from the
+ * surface's size, its anchor and its margin inside the output, and takes an
+ * exclusive zone out of what the next surfaces may use. The order is dwl's
+ * (arrangelayers()): layer by layer from the background up, the surfaces that
+ * reserve space first, the others sharing what is left. */
+static void arrange_layers(struct wm *wm, struct wlr_output *output) {
+	struct wlr_box full_area;
+	wlr_output_layout_get_box(wm->output_layout, output, &full_area);
+	struct wlr_box usable_area = full_area;
+
+	for (int layer = 0; layer <= ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY; layer++) {
+		for (int exclusive = 1; exclusive >= 0; exclusive--) {
+			struct layer_surface *layer_surface;
+			wl_list_for_each(layer_surface, &wm->layer_surfaces, link) {
+				struct wlr_layer_surface_v1 *ls =
+					layer_surface->layer_surface;
+				if (ls->output != output || !ls->initialized
+						|| (int)ls->current.layer != layer
+						|| exclusive != (ls->current.exclusive_zone > 0)) {
+					continue;
+				}
+				wlr_scene_layer_surface_v1_configure(
+					layer_surface->scene_layer, &full_area, &usable_area);
+				layer_surface_update_blur(layer_surface);
+			}
+		}
+	}
+}
+
+static void handle_layer_surface_map(struct wl_listener *listener, void *data) {
+	struct layer_surface *layer_surface =
+		wl_container_of(listener, layer_surface, map);
+
+	layer_surface->mapped = true;
+	wlr_log(WLR_DEBUG, "fx-test: layer surface %d mapped (%dx%d)",
+		layer_surface->id,
+		layer_surface->layer_surface->surface->current.width,
+		layer_surface->layer_surface->surface->current.height);
+
+	// The blur is sized from the surface, and the buffer that just arrived is
+	// what gave it a size: the commit that carried it changed no state, so the
+	// commit handler above did not arrange the surface
+	layer_surface_apply_effects(layer_surface);
+
+	if (layer_surface->wm->map_wait == layer_surface->id) {
+		layer_surface->wm->map_wait = 0;
+		control_reply_ok(layer_surface->wm->control, "wait_mapped");
+		control_reply_send(layer_surface->wm->control);
+	}
+}
+
+static void handle_layer_surface_commit(struct wl_listener *listener,
+		void *data) {
+	struct layer_surface *layer_surface =
+		wl_container_of(listener, layer_surface, commit);
+	struct wm *wm = layer_surface->wm;
+	struct wlr_layer_surface_v1 *ls = layer_surface->layer_surface;
+
+	if (ls->initial_commit) {
+		// The state the client asked for is the pending one until this commit
+		// is applied, so the arrange sees it (tinywl does the same)
+		struct wlr_layer_surface_v1_state old_state = ls->current;
+		ls->current = ls->pending;
+		arrange_layers(wm, ls->output);
+		ls->current = old_state;
+		return;
+	}
+
+	// A configure on every commit would answer itself: the client commits the
+	// state it was configured for, and the next arrange would configure it
+	// again. dwl skips the commits that change nothing for the same reason.
+	if (ls->current.committed == 0
+			&& layer_surface->mapped == ls->surface->mapped) {
+		return;
+	}
+	layer_surface->mapped = ls->surface->mapped;
+
+	// The client can ask for another layer, and the tree has to be where that
+	// layer is drawn
+	struct wlr_scene_tree *tree = wm->layer_trees[ls->current.layer];
+	if (layer_surface->scene_layer->tree->node.parent != tree) {
+		wlr_scene_node_reparent(&layer_surface->scene_layer->tree->node, tree);
+	}
+
+	layer_surface_apply_effects(layer_surface);
+	layer_surface_update_blur(layer_surface);
+	arrange_layers(wm, ls->output);
+	layer_tree_raise(wm, ls->current.layer);
+}
+
+static void handle_layer_surface_destroy(struct wl_listener *listener,
+		void *data) {
+	struct layer_surface *layer_surface =
+		wl_container_of(listener, layer_surface, destroy);
+	struct wm *wm = layer_surface->wm;
+
+	wl_list_remove(&layer_surface->commit.link);
+	wl_list_remove(&layer_surface->map.link);
+	wl_list_remove(&layer_surface->destroy.link);
+	wl_list_remove(&layer_surface->link);
+	if (wm->map_wait == layer_surface->id) {
+		wm->map_wait = 0;
+	}
+	free(layer_surface);
+}
+
+static void handle_new_layer_surface(struct wl_listener *listener, void *data) {
+	struct wm *wm = wl_container_of(listener, wm, new_layer_surface);
+	struct wlr_layer_surface_v1 *ls = data;
+
+	if (ls->output == NULL) {
+		if (wl_list_empty(&wm->outputs)) {
+			wlr_layer_surface_v1_destroy(ls);
+			return;
+		}
+		struct output *output = wl_container_of(wm->outputs.next, output, link);
+		ls->output = output->wlr_output;
+	}
+
+	struct layer_surface *layer_surface = calloc(1, sizeof(*layer_surface));
+	if (layer_surface == NULL) {
+		return;
+	}
+	layer_surface->wm = wm;
+	layer_surface->id = ++wm->next_client_id;
+	layer_surface->layer_surface = ls;
+	layer_surface->scene_layer = wlr_scene_layer_surface_v1_create(
+		wm->layer_trees[ls->pending.layer], ls);
+	if (layer_surface->scene_layer == NULL) {
+		free(layer_surface);
+		return;
+	}
+
+	layer_surface->commit.notify = handle_layer_surface_commit;
+	wl_signal_add(&ls->surface->events.commit, &layer_surface->commit);
+	layer_surface->map.notify = handle_layer_surface_map;
+	wl_signal_add(&ls->surface->events.map, &layer_surface->map);
+	layer_surface->destroy.notify = handle_layer_surface_destroy;
+	wl_signal_add(&ls->events.destroy, &layer_surface->destroy);
+	wl_list_insert(&wm->layer_surfaces, &layer_surface->link);
+
+	// The blur comes first: it ends up below the surface's own content
+	layer_surface_apply_effects(layer_surface);
+	layer_tree_raise(wm, ls->pending.layer);
+
+	wlr_surface_send_enter(ls->surface, ls->output);
+
+	// A layer surface is not a client: a spawn_client waiting for a window
+	// would wait forever (dwl's test_layer_created answers for it)
+	if (!wm->spawn_pending) {
+		return;
+	}
+	pid_t pid = 0;
+	if (ls->surface->resource != NULL) {
+		wl_client_get_credentials(wl_resource_get_client(ls->surface->resource),
+			&pid, NULL, NULL);
+	}
+	if (pid <= 0 || getpgid(pid) != wm->spawn_pgid) {
+		return;
+	}
+
+	wm->spawn_pending = false;
+	control_reply(wm->control, "OK spawn_client %d\n", layer_surface->id);
+	control_reply_send(wm->control);
+}
+
 /* Starts a program the way a scenario needs it: its own process group, so it can
  * be killed as a tree, and Wayland backends pinned for the toolkits that would
  * otherwise pick X11 underneath a test compositor. */
@@ -1260,12 +1532,17 @@ static void cmd_wait_mapped(struct control *control, int argc, char **argv,
 		control_reply_err(control, argv[0], "usage: wait_mapped <id>");
 		return;
 	}
-	struct client *client = find_client(wm, atoi(argv[1]));
-	if (client == NULL) {
+	int id = atoi(argv[1]);
+	struct client *client = find_client(wm, id);
+	// A layer surface is not a client, but a scenario waits for it the same way
+	struct layer_surface *layer_surface = client == NULL
+		? find_layer_surface(wm, id) : NULL;
+	if (client == NULL && layer_surface == NULL) {
 		control_reply_err(control, argv[0], "no client %s", argv[1]);
 		return;
 	}
-	if (client->mapped) {
+	if ((client != NULL && client->mapped)
+			|| (layer_surface != NULL && layer_surface->mapped)) {
 		control_reply_ok(control, argv[0]);
 		return;
 	}
@@ -1274,7 +1551,7 @@ static void cmd_wait_mapped(struct control *control, int argc, char **argv,
 		return;
 	}
 
-	wm->map_wait = client->id;
+	wm->map_wait = id;
 	// Answered at the map, by handle_client_map()
 }
 
@@ -1934,6 +2211,13 @@ static void cmd_set_effects(struct control *control, int argc, char **argv,
 	wl_list_for_each(watch, &wm->popup_watches, link) {
 		popup_apply_effects(watch);
 	}
+	// ...and so do the layer surfaces: a notification blurs the wallpaper
+	// behind it while the blur is on, and nothing when it is off
+	struct layer_surface *layer_surface;
+	wl_list_for_each(layer_surface, &wm->layer_surfaces, link) {
+		layer_surface_apply_effects(layer_surface);
+		layer_surface_update_blur(layer_surface);
+	}
 
 	control_reply_ok(control, argv[0]);
 }
@@ -1974,6 +2258,7 @@ int main(int argc, char **argv) {
 	struct wm wm = {0};
 	wl_list_init(&wm.outputs);
 	wl_list_init(&wm.clients);
+	wl_list_init(&wm.layer_surfaces);
 	wl_list_init(&wm.popup_watches);
 	wm.popup_wait = -1;
 	// Solid green, as the rect this replaced was: a scenario that wants a
@@ -2032,6 +2317,17 @@ int main(int argc, char **argv) {
 	}
 	wm.scene_layout = wlr_scene_attach_output_layout(wm.scene, wm.output_layout);
 
+	// One tree per layer, in the order the protocol names them. The windows come
+	// after these, so the top and the overlay layers are raised when they are
+	// used (layer_tree_raise())
+	for (int i = 0; i <= ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY; i++) {
+		wm.layer_trees[i] = wlr_scene_tree_create(&wm.scene->tree);
+		if (wm.layer_trees[i] == NULL) {
+			wlr_log(WLR_ERROR, "fx-test: cannot create the layer trees");
+			goto error_allocator;
+		}
+	}
+
 	wm.seat = wlr_seat_create(wm.display, "seat0");
 	if (wm.seat == NULL) {
 		wlr_log(WLR_ERROR, "fx-test: cannot create the seat");
@@ -2046,6 +2342,18 @@ int main(int argc, char **argv) {
 	wm.new_toplevel.notify = handle_new_toplevel;
 	wl_signal_add(&xdg_shell->events.new_toplevel, &wm.new_toplevel);
 	wm.new_toplevel_added = true;
+
+	// 4 is what this compositor arranges: the layers, the anchor, the margin,
+	// the size, the exclusive zone and the keyboard interactivity
+	struct wlr_layer_shell_v1 *layer_shell = wlr_layer_shell_v1_create(wm.display,
+		4);
+	if (layer_shell == NULL) {
+		wlr_log(WLR_ERROR, "fx-test: cannot create the layer shell");
+		goto error_allocator;
+	}
+	wm.new_layer_surface.notify = handle_new_layer_surface;
+	wl_signal_add(&layer_shell->events.new_surface, &wm.new_layer_surface);
+	wm.new_layer_surface_added = true;
 
 	wm.new_output.notify = handle_new_output;
 	wl_signal_add(&wm.backend->events.new_output, &wm.new_output);
