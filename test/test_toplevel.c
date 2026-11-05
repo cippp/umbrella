@@ -6,8 +6,8 @@
  * something the test chose.
  *
  *   test-toplevel [--size WxH] [--color RRGGBB[AA]] [--toggle RRGGBB[AA]]
- *                 [--popup [--popup-toggle] [--popup-color RRGGBB[AA]]
- *                  [--popup-size WxH]]
+ *                 [--popup [--popup-toggle] [--popup-outside]
+ *                  [--popup-color RRGGBB[AA]] [--popup-size WxH]]
  *
  * The colour takes an alpha as a second half (`10101080`, the same value dwl's
  * scenarios use), and then the buffer is ARGB8888 instead of XRGB8888: a
@@ -24,7 +24,9 @@
  * it goes away, and `--popup-size` makes it smaller when a scenario wants the
  * damage to fall inside the window. `--popup-toggle` makes SIGUSR1 hide it
  * instead of changing the colour, so the scenario can watch that area being
- * redrawn.
+ * redrawn. `--popup-outside` places it below the parent, aligned to its left
+ * edge, so what is behind it is the wallpaper and not the window's own content:
+ * that is the popup whose blur the compositor draws.
  *
  * It exits on its own when the compositor goes away, so a scenario can kill the
  * compositor and be sure nothing is left behind.
@@ -96,6 +98,9 @@ struct client {
 	bool popup_visible;
 	// SIGUSR1 shows and hides it instead of changing the colour
 	bool popup_toggle;
+	// Below the parent instead of over it, so the wallpaper is behind it: the
+	// backdrop a menu's own blur has to sample (dwl's --popup-outside)
+	bool popup_outside;
 };
 
 /* A signal handler cannot talk to Wayland, so it wakes the loop through a pipe:
@@ -362,9 +367,12 @@ static void create_popup(struct client *client) {
 	int width = client->popup_width > 0 ? client->popup_width : client->width;
 	int height = client->popup_height > 0 ? client->popup_height : client->height;
 
-	// Over the window's top-left corner: what it covers is the window's own
-	// backdrop, the region a blur has to be re-sampled in
-	xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+	// Over the window's top-left corner, or below it and aligned to its left
+	// edge: what the popup covers is then the wallpaper, the backdrop the
+	// compositor puts a blur of its own behind (`--popup-outside`, as in dwl)
+	xdg_positioner_set_anchor(positioner, client->popup_outside
+		? XDG_POSITIONER_ANCHOR_BOTTOM_LEFT
+		: XDG_POSITIONER_ANCHOR_TOP_LEFT);
 	xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
 	// The protocol wants both a size and a non-zero anchor rectangle
 	xdg_positioner_set_size(positioner, width, height);
@@ -456,6 +464,9 @@ int main(int argc, char **argv) {
 			client.has_popup = true;
 			client.popup_toggle = true;
 			client.has_toggle = true;
+		} else if (strcmp(argv[i], "--popup-outside") == 0) {
+			// A placement, not a popup of its own: --popup still asks for one
+			client.popup_outside = true;
 		} else if (strcmp(argv[i], "--popup-color") == 0 && i + 1 < argc) {
 			if (!parse_color(argv[++i], &client.popup_color,
 					&client.popup_has_alpha)) {
@@ -472,7 +483,8 @@ int main(int argc, char **argv) {
 		} else {
 			fprintf(stderr, "usage: %s [--size WxH] [--color RRGGBB[AA]]"
 				" [--toggle RRGGBB[AA]] [--popup [--popup-toggle]"
-				" [--popup-color RRGGBB[AA]] [--popup-size WxH]]\n", argv[0]);
+				" [--popup-outside] [--popup-color RRGGBB[AA]]"
+				" [--popup-size WxH]]\n", argv[0]);
 			return 1;
 		}
 	}

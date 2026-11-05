@@ -786,6 +786,11 @@ struct popup_watch {
 	// The popup is a scene node of its own, above its parent's: the scene does
 	// not build it from the protocol, the compositor is the one that does
 	struct wlr_scene_tree *tree;
+	// The blur behind the popup, a child of its tree and below its content:
+	// a translucent menu samples whatever is drawn behind it, which for a
+	// popup next to its parent is the wallpaper (dwl creates one when the
+	// parent has a blur)
+	struct wlr_scene_blur *blur;
 	// The initial commit is the first moment the surface is initialized, and a
 	// configure cannot be scheduled before it
 	bool configured;
@@ -823,10 +828,60 @@ static void handle_popup_destroy(struct wl_listener *listener, void *data) {
  * this the client never gets a size and never draws one. The configure waits for
  * the initial commit, because the xdg surface is not initialized before it (and
  * schedule_configure() asserts on that). */
+/* The blur follows the popup's geometry: the surface has none before its first
+ * configure, and a scenario resizes a menu the same way it resizes a window. */
+static void popup_update_blur(struct popup_watch *watch) {
+	if (watch->blur == NULL) {
+		return;
+	}
+	// The popup's own geometry, relative to the parent's: the menu is what it
+	// covers. A client that draws its menu in a subsurface leaves the popup's
+	// surface with a small or empty buffer, and before the first configure
+	// there is no geometry at all — then there is nothing to size it from
+	struct wlr_box geometry = watch->popup->current.geometry;
+	if (geometry.width <= 0 || geometry.height <= 0) {
+		geometry.width = watch->popup->base->surface->current.width;
+		geometry.height = watch->popup->base->surface->current.height;
+	}
+	if (geometry.width <= 0 || geometry.height <= 0) {
+		return;
+	}
+	wlr_scene_blur_set_size(watch->blur, geometry.width, geometry.height);
+}
+
+/* Called whenever the effects change: the popup's blur exists only while the
+ * blur does, the same rule the windows follow. */
+static void popup_apply_effects(struct popup_watch *watch) {
+	struct wm *wm = watch->wm;
+	bool wanted = wm->blur_passes > 0 && wm->blur_radius > 0;
+
+	if (!wanted) {
+		if (watch->blur != NULL) {
+			wlr_scene_node_destroy(&watch->blur->node);
+			watch->blur = NULL;
+		}
+		return;
+	}
+
+	if (watch->blur == NULL) {
+		watch->blur = wlr_scene_blur_create(watch->tree, 0, 0);
+		if (watch->blur == NULL) {
+			return;
+		}
+		// Below the popup's content: the menu is what is drawn over the blur
+		wlr_scene_node_lower_to_bottom(&watch->blur->node);
+	}
+	wlr_scene_blur_set_should_only_blur_bottom_layer(watch->blur,
+		wm->blur_cache);
+	popup_update_blur(watch);
+}
+
 static void handle_popup_initial_commit(struct wl_listener *listener,
 		void *data) {
 	struct popup_watch *watch = wl_container_of(listener, watch, commit);
 	struct wm *wm = watch->wm;
+
+	popup_update_blur(watch);
 
 	if (watch->configured || !watch->popup->base->initialized) {
 		return;
@@ -862,6 +917,8 @@ static struct popup_watch *watch_popup(struct wm *wm,
 		free(watch);
 		return NULL;
 	}
+
+	popup_apply_effects(watch);
 
 	watch->commit.notify = handle_popup_initial_commit;
 	wl_signal_add(&popup->base->surface->events.commit, &watch->commit);
@@ -1670,6 +1727,14 @@ static void cmd_blur_cache(struct control *control, int argc, char **argv,
 				enable);
 		}
 	}
+	// A popup's blur samples the cache the same way a window's does
+	struct popup_watch *watch;
+	wl_list_for_each(watch, &wm->popup_watches, link) {
+		if (watch->blur != NULL) {
+			wlr_scene_blur_set_should_only_blur_bottom_layer(watch->blur,
+				enable);
+		}
+	}
 
 	control_reply_ok(control, argv[0]);
 }
@@ -1862,6 +1927,12 @@ static void cmd_set_effects(struct control *control, int argc, char **argv,
 	struct client *client;
 	wl_list_for_each(client, &wm->clients, link) {
 		client_apply_effects(client);
+	}
+	// Menus follow the same rule: a popup whose parent has a blur gets one of
+	// its own, and turning the blur off takes it away
+	struct popup_watch *watch;
+	wl_list_for_each(watch, &wm->popup_watches, link) {
+		popup_apply_effects(watch);
 	}
 
 	control_reply_ok(control, argv[0]);
