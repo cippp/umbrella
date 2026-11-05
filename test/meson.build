@@ -37,6 +37,11 @@ foreach scenario : ['focus', 'shadow_falloff', 'damage_on_move', 'corner_radius'
 			test_toplevel.full_path(),
 		],
 		suite: 'gpu',
+		# The two benchmarks time the device. Meson runs tests in parallel by
+		# default, and another compositor drawing its own frames is enough to
+		# turn the cache's 0.3x into 1.2x — the run then fails on contention,
+		# not on the code. An exclusive test waits for every other one.
+		is_parallel: scenario != 'blur_cache_ab' and scenario != 'perf_renderer_cost',
 	)
 endforeach
 
