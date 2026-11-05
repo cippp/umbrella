@@ -5,7 +5,10 @@ who has the focus.
 The border is the whole feedback a focus change has, and the shadow is the
 effect that has to follow the window: the point is that both are on the right
 output, that the unfocused window does not get the focused decoration, and that
-the content of neither window is touched by the swap.
+the content of neither window is touched by the swap. A focus change touches a
+border on each output, so the last third of the test compares a partial render
+of each output with the full render of the same state: the damage has to be per
+output, not only on the one that gained the focus.
 """
 
 import os
@@ -13,7 +16,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fxscenario as fx
-from fxscenario import check_pixel
+from fxscenario import check_pixel, check_region_equals
 
 EXE = os.path.abspath(sys.argv[1])
 CLIENT = os.path.abspath(sys.argv[2])
@@ -62,7 +65,17 @@ def main():
         a1 = compositor.dump(first)
         a2 = compositor.dump(second)
 
+        # The focus change touches a border on each output, so each output has
+        # to have damaged its own half. The partial captures come first: a full
+        # dump damages the whole output and would hide an incomplete one.
         compositor.ok("focus 2")
+        # A partial capture still redraws the damage the last frames left in the
+        # ring, and the two full dumps above are in it: one capture per output is
+        # thrown away so the next one sees the focus change's own damage
+        compositor.dump_partial(first)
+        compositor.dump_partial(second)
+        b1p = compositor.dump_partial(first)
+        b2p = compositor.dump_partial(second)
         b1 = compositor.dump(first)
         b2 = compositor.dump(second)
 
@@ -110,6 +123,15 @@ def main():
         if pixel[2] < 20 or pixel[1] > 250:
             raise fx.ScenarioError("the shadow is missing next to %s: (%d, %d) is %s"
                                    % (who, shadow_x, shadow_y, pixel))
+
+    # --- each output's natural damage covered its own half of the swap ----------
+    # A partial render that kept the old border on the output that lost the focus
+    # looks right in every pixel probe above, because those are taken on complete
+    # frames: only the comparison with the full render of the same state sees it
+    check_region_equals(b1p, b1, (0, 0, WIDTH, HEIGHT),
+                        "the first output's natural damage covered the swap")
+    check_region_equals(b2p, b2, (0, 0, WIDTH, HEIGHT),
+                        "the second output's natural damage covered the swap")
 
     # --- neither output sees the other's window ---------------------------------
     check_pixel(b1, 200, 250, "the far end of the first output", want=BACKGROUND)
