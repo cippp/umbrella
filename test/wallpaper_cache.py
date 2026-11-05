@@ -12,8 +12,18 @@ The scenario is three captures of the same window: over the green checkerboard,
 with no wallpaper at all, and over the same checkerboard restored. The first two
 have to differ (a cache nobody invalidates keeps the green, and the region is
 inside the window because the wallpaper's own pixels disappear either way), and
-the first and the third have to be **identical** — a mixture of caches, or a
-cache that grew a second picture, would show here.
+the first and the third have to be **identical**, byte for byte — a mixture of
+caches, or a cache that grew a second picture, would show here.
+
+The first capture is taken after the wallpaper is set a second time, so all
+three states are filled by the same route: a dirty cache, a fully damaged
+output, and a blur of a frame that was drawn in full. The first fill after the
+window appears is not comparable to anything: it lands in a frame whose history
+depends on how many frames ran before, and the same wallpaper and window then
+come out 1 LSB apart in places (measured under suite load: green range 1, 3 or
+5, MAE 1.3, no pixel moved). Filled the way below, both renderers give the same
+picture on every run — GLES2 range 3/5/3, Vulkan 4/8/4, MAE 0.000 between the
+first and the third capture over ten runs each.
 
 `kill_wallpaper` is dwl's command of the same name: it removes the backdrop
 without replacing it, which is what a dying layer surface does there. Without
@@ -54,6 +64,18 @@ def main():
                       % (CLIENT, WIN_W, WIN_H))
         compositor.ok("wait_mapped 1")
         compositor.ok("move 1 %d %d" % (WIN_X, WIN_Y))
+
+        # The reference is a cache filled with everything already on screen: the
+        # wallpaper is set a second time, which marks the cache dirty and
+        # damages the whole output, so the blur reads a frame that was drawn in
+        # full. The first fill is not comparable: it happens in a frame whose
+        # history depends on how many frames ran before the window appeared, and
+        # the same wallpaper and window then come out 1 LSB apart (measured: a
+        # green range of 1, 3 or 5 with no pixel moved, MAE 1.3 between two runs).
+        # The two later states are filled by the invalidation under test, and
+        # they have to match this one exactly, so they have to be born the same
+        # way.
+        compositor.ok("set_wallpaper checker 16 00ff00 ffffff")
 
         # Two complete frames per state, and the capture is the second one: the
         # cached backdrop is filled in the frame it is drawn in, so the frame
@@ -103,17 +125,14 @@ def main():
                        mean_min=[55, 110, 55], mean_max=[110, 200, 110],
                        std_max=[4, 4, 4], range_max=[12, 8, 12])
 
-    # The same wallpaper, and the same picture again. Not byte for byte: the
-    # cached backdrop is refreshed in the frame it is drawn in, so a frame that
-    # lands between two commands can leave the *next* one showing the cache it
-    # had a moment earlier — up to 8 LSB here, and only inside the window (the
-    # backdrop outside it is identical, which is how this was traced). Measured
-    # with the code in place: MAE 0.48, max_delta 8, no pixel over 8; without the
-    # invalidation on `set_wallpaper` the window shows the black screen the
-    # wallpaper had replaced, which no limit here allows
+    # The same wallpaper, and the same picture again — byte for byte. All three
+    # states were filled the same way, so nothing here depends on how many
+    # frames ran before the capture: measured MAE 0.000, max_delta 0, ten runs on
+    # each renderer. Without the invalidation on `set_wallpaper` the window shows
+    # the black screen the wallpaper had replaced, which no limit here allows
     check_region_within(with_wallpaper, restored, REGION,
                         "the restored wallpaper is the first picture again",
-                        mae=1.0, max_delta=12, frac_over_8=0.001)
+                        mae=0.0, max_delta=0, frac_over_8=0.0)
     check_region_stats(restored, REGION, "the restored picture is the wallpaper",
                        mean_min=[55, 110, 55], mean_max=[110, 200, 110],
                        std_max=[4, 4, 4], range_max=[12, 8, 12])
