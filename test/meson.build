@@ -24,7 +24,8 @@ test(
 # The scenarios: they drive the compositor through the channel and assert on the
 # captures, so they need a renderer and are in the gpu suite like the wlroots
 # tests that do. `shadow_falloff` is dwl's scenario of the same name, with the
-# same steps and the same numbers.
+# same steps; it starts a compositor per renderer because its bands are measured
+# on each.
 python3 = find_program('python3', native: true)
 foreach scenario : ['focus', 'shadow_falloff', 'damage_on_move', 'corner_radius', 'corner_radius_rotated', 'surface_change', 'damage_blur', 'blur_resample', 'wallpaper_cache', 'perf_renderer_cost']
 	test(
