@@ -305,6 +305,52 @@ def check_region_within(a, b, rect, label, mae=0.5, max_delta=12,
     return metrics
 
 
+def check_regions_within(a, rect_a, b, rect_b, label, mae=0.5, max_delta=12,
+                         frac_over_8=0.001):
+    """Two rectangles, each in its own place, agree within all three limits.
+
+    dwl's `regions_equal` compares a band beside a window's edge with a band in
+    the middle of the same window: the edge gets the same pixels as the middle
+    unless something in the compositor reaches inwards (a halo, a border drawn
+    over the content, a wrong offscreen offset). `check_region_within` compares
+    one rectangle of two captures; this one compares two rectangles of one
+    capture, or of two, as long as they are the same shape. The limits have the
+    same meaning and are measured the same way, at the call site."""
+    if tuple(rect_a[2:]) != tuple(rect_b[2:]):
+        raise ScenarioError("%s: %s and %s are not the same shape"
+                            % (label, rect_a, rect_b))
+    total = 0
+    channels = 0
+    worst = 0
+    off = 0
+    pixels = 0
+    for (_, _, here), (_, _, there) in zip(region_pixels(a, rect_a),
+                                           region_pixels(b, rect_b)):
+        deltas = [abs(p - q) for p, q in zip(here, there)]
+        total += sum(deltas)
+        channels += len(deltas)
+        pixels += 1
+        delta = max(deltas)
+        if delta > worst:
+            worst = delta
+        if delta > 8:
+            off += 1
+    metrics = {
+        "mae": total / channels if channels else 0.0,
+        "max_delta": worst,
+        "frac_over_8": off / pixels if pixels else 0.0,
+    }
+    if (metrics["mae"] > mae or metrics["max_delta"] > max_delta
+            or metrics["frac_over_8"] > frac_over_8):
+        raise ScenarioError("%s: %s against %s: MAE %.2f/%.2f, max_delta %d/%d, "
+                            "%.2f%%/%.2f%% of pixels off by >8"
+                            % (label, rect_a, rect_b, metrics["mae"], mae,
+                               metrics["max_delta"], max_delta,
+                               100 * metrics["frac_over_8"],
+                               100 * frac_over_8))
+    return metrics
+
+
 def region_mean_difference(a, b, rect):
     """The mean absolute difference per channel inside a rectangle, 0-255."""
     total = 0
