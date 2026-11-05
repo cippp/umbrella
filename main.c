@@ -1145,12 +1145,21 @@ static void layer_surface_update_blur(struct layer_surface *layer_surface) {
 	wlr_scene_blur_set_size(layer_surface->blur, width, height);
 }
 
-/* Called whenever the effects change: a layer surface gets a blur only while
- * the blur is on, and only in the layers dwl gives one to (the top and the
- * overlay: a background layer surface is behind the wallpaper, so there is
- * nothing under it to sample). */
+/* Called whenever the effects change: a layer surface takes the same corner
+ * radius a window does, applied to its own buffer, and a blur only while the
+ * blur is on and only in the layers dwl gives one to (the top and the overlay:
+ * a background layer surface sits behind the wallpaper, so there is nothing
+ * under it to sample). */
 static void layer_surface_apply_effects(struct layer_surface *layer_surface) {
 	struct wm *wm = layer_surface->wm;
+
+	// All four corners: a notification floats away from the screen edges. dwl
+	// squares the corners a panel has *on* an edge (layer_corner_radii()),
+	// which this compositor does not do yet — its layer surfaces are the ones a
+	// scenario places with a margin.
+	wlr_scene_node_for_each_buffer(&layer_surface->scene_layer->tree->node,
+		set_corner_radii, &wm->corner_radii);
+
 	bool wanted = wm->blur_passes > 0 && wm->blur_radius > 0
 		&& layer_surface->layer_surface->pending.layer
 			>= ZWLR_LAYER_SHELL_V1_LAYER_TOP;
@@ -1638,6 +1647,12 @@ static void cmd_corner_radii(struct control *control, int argc, char **argv,
 	struct client *client;
 	wl_list_for_each(client, &wm->clients, link) {
 		client_apply_effects(client);
+	}
+	// A notification rounds with the same radii the windows do
+	struct layer_surface *layer_surface;
+	wl_list_for_each(layer_surface, &wm->layer_surfaces, link) {
+		layer_surface_apply_effects(layer_surface);
+		layer_surface_update_blur(layer_surface);
 	}
 
 	control_reply_ok(control, argv[0]);
