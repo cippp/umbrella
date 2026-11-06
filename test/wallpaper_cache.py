@@ -23,7 +23,11 @@ depends on how many frames ran before, and the same wallpaper and window then
 come out 1 LSB apart in places (measured under suite load: green range 1, 3 or
 5, MAE 1.3, no pixel moved). Filled the way below, both renderers give the same
 picture on every run — GLES2 range 3/5/3, Vulkan 4/8/4, MAE 0.000 between the
-first and the third capture over ten runs each.
+first and the third capture over ten runs each. The frame history was the
+border ring baked into the first fill (see blur_cache_backdrop.py); since the
+scene composes the cells a dirty cache reads, the first fill and the re-filled
+one are the same picture again (0.0 over the window, 3/3 runs), and the re-fill
+stays because it also makes the capture independent of how many frames ran.
 
 `kill_wallpaper` is dwl's command of the same name: it removes the backdrop
 without replacing it, which is what a dying layer surface does there. Without

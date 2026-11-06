@@ -52,6 +52,10 @@
 // capture: the border of the focused window is blue, every other is grey.
 // The shadow is drawn on top of a solid green background, because a shadow on
 // black is invisible and "drew nothing" would look like "drew black".
+// The border is a ring of opaque rects around a window, and a scenario can
+// widen it with `border <px>`. It is one of the two knobs the cache's fill
+// depends on: the ring is what an opaque node above the cache culls, so how
+// wide it is decides how much of the backdrop the fill cannot find.
 #define BORDER_WIDTH 4
 static const float BORDER_FOCUSED[4] = {0.0f, 0.33f, 0.47f, 1.0f};   // #005577
 static const float BORDER_UNFOCUSED[4] = {0.27f, 0.27f, 0.27f, 1.0f}; // #444444
@@ -220,6 +224,8 @@ struct wm {
 	int blur_passes;
 	int blur_radius;
 	float shadow_sigma;
+	// The ring of opaque rects around every window, default BORDER_WIDTH
+	int border_width;
 	// Per corner, like the renderer takes them: `set_effects radius N` sets all
 	// four, `corner_radii` sets them apart. The scenario that rotates the output
 	// needs one corner rounded and three square, because a symmetric shape would
@@ -730,7 +736,8 @@ static void client_apply_effects(struct client *client) {
 	// below the window, which is raised last.
 	const float *border_color = client->id == wm->focused ? BORDER_FOCUSED
 		: BORDER_UNFOCUSED;
-	if (!corner_radii_is_empty(wm->corner_radii)) {
+	int border = wm->border_width;
+	if (border > 0 && !corner_radii_is_empty(wm->corner_radii)) {
 		// One rect the size of the window and its border, with the window's own
 		// rounded rect cut out of it: the interior is a hole, not a plate, so a
 		// translucent window does not show the border through itself. The outer
@@ -738,25 +745,24 @@ static void client_apply_effects(struct client *client) {
 		// same width all the way round, corners included. dwl draws its rounded
 		// border the same way (dwl/patches.c, update_client_decorations()).
 		struct wlr_scene_rect *ring = wlr_scene_rect_create(client->group,
-			width + 2 * BORDER_WIDTH, height + 2 * BORDER_WIDTH, border_color);
+			width + 2 * border, height + 2 * border, border_color);
 		if (ring != NULL) {
-			wlr_scene_node_set_position(&ring->node, -BORDER_WIDTH,
-				-BORDER_WIDTH);
+			wlr_scene_node_set_position(&ring->node, -border, -border);
 			wlr_scene_rect_set_corner_radii(ring,
-				corner_radii_grow(wm->corner_radii, BORDER_WIDTH));
+				corner_radii_grow(wm->corner_radii, border));
 			wlr_scene_rect_set_clipped_region(ring, (struct clipped_region) {
-				.area = { BORDER_WIDTH, BORDER_WIDTH, width, height },
+				.area = { border, border, width, height },
 				.corners = wm->corner_radii,
 			});
 			client->border[client->border_count++] = ring;
 		}
-	} else {
+	} else if (border > 0) {
 		const int strips[4][4] = {
 			// x, y, width, height, relative to the window
-			{-BORDER_WIDTH, -BORDER_WIDTH, width + 2 * BORDER_WIDTH, BORDER_WIDTH},
-			{-BORDER_WIDTH, height, width + 2 * BORDER_WIDTH, BORDER_WIDTH},
-			{-BORDER_WIDTH, 0, BORDER_WIDTH, height},
-			{width, 0, BORDER_WIDTH, height},
+			{-border, -border, width + 2 * border, border},
+			{-border, height, width + 2 * border, border},
+			{-border, 0, border, height},
+			{width, 0, border, height},
 		};
 		for (size_t i = 0; i < sizeof(strips) / sizeof(strips[0]); i++) {
 			struct wlr_scene_rect *strip = wlr_scene_rect_create(client->group,
@@ -2041,6 +2047,38 @@ static void cmd_blur_cache(struct control *control, int argc, char **argv,
 }
 
 /*
+ * border <px>
+ *
+ * How wide the opaque ring around a window is, in pixels; 0 draws none. The
+ * ring is redrawn from scratch for every window, so a scenario can change it
+ * at any time. It exists because the ring is the simplest node an opaque node
+ * above a blur cache can put in the way: the wider it is, the more of the
+ * backdrop the cache's fill cannot find in the buffer.
+ */
+static void cmd_border(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 2) {
+		control_reply_err(control, argv[0], "usage: %s <px>", argv[0]);
+		return;
+	}
+	int width = atoi(argv[1]);
+	if (width < 0) {
+		control_reply_err(control, argv[0], "a border cannot be negative");
+		return;
+	}
+
+	wm->border_width = width;
+	struct client *client;
+	wl_list_for_each(client, &wm->clients, link) {
+		client_apply_effects(client);
+	}
+
+	control_reply_ok(control, argv[0]);
+}
+
+/*
  * blur_rect <x> <y> <w> <h>
  * blur_rect off
  *
@@ -2405,6 +2443,7 @@ int main(int argc, char **argv) {
 	// backdrop with something to blur asks for the checker
 	wm.wallpaper = (struct wallpaper){ .cell = 0, .a = 0x00ff00, .b = 0xffffff };
 	wm.wallpaper_set = true;
+	wm.border_width = BORDER_WIDTH;
 
 	wm.display = wl_display_create();
 	if (wm.display == NULL) {
@@ -2525,6 +2564,7 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "set_wallpaper", cmd_set_wallpaper, &wm);
 	control_add_command(wm.control, "kill_wallpaper", cmd_kill_wallpaper, &wm);
 	control_add_command(wm.control, "blur_cache", cmd_blur_cache, &wm);
+	control_add_command(wm.control, "border", cmd_border, &wm);
 	control_add_command(wm.control, "blur_rect", cmd_blur_rect, &wm);
 	control_add_command(wm.control, "perf_start", cmd_perf_start, &wm);
 	control_add_command(wm.control, "perf_frame", cmd_perf_frame, &wm);

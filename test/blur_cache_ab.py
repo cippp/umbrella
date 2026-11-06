@@ -80,6 +80,14 @@ def main():
     renderer = os.environ.get("WLR_RENDERER", "default")
     with fx.Compositor(EXE, WIDTH, HEIGHT) as compositor:
         compositor.ok("set_effects blur 3 5 shadow 0 radius 0")
+        # No border: a ring of opaque rects above the window is painted into
+        # the frame buffer after the blur node, so the chain reads the previous
+        # frame's ring where the border is - a border ghost in the chain, which
+        # the cache (a picture of the backdrop) does not have, and the two are
+        # then legitimately two different pictures. That is measured in
+        # blur_cache_backdrop.py; here the border would only hide a real
+        # difference between the paths under a known one
+        compositor.ok("border 0")
         compositor.ok("set_wallpaper checker 16 00ff00 ffffff")
         compositor.ok("spawn_client %s --size %dx%d --color 10101080"
                       % (CLIENT, WIN_W, WIN_H))
