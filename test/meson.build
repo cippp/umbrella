@@ -27,7 +27,7 @@ test(
 # same steps; it starts a compositor per renderer because its bands are measured
 # on each.
 python3 = find_program('python3', native: true)
-foreach scenario : ['focus', 'shadow_falloff', 'damage_on_move', 'corner_radius', 'corner_radius_rotated', 'surface_change', 'damage_blur', 'popup_blur', 'multi_output', 'blur_resample', 'wallpaper_cache', 'blur_cache_ab', 'blur_parity', 'alpha_bleed', 'alpha_stage', 'layer_shell_blur', 'layer_shell_notification', 'perf_renderer_cost']
+foreach scenario : ['focus', 'shadow_falloff', 'damage_on_move', 'corner_radius', 'corner_radius_rotated', 'surface_change', 'damage_blur', 'popup_blur', 'multi_output', 'blur_resample', 'wallpaper_cache', 'blur_cache_ab', 'blur_parity', 'alpha_bleed', 'alpha_stage', 'effects_off', 'layer_shell_blur', 'layer_shell_notification', 'perf_renderer_cost']
 	test(
 		scenario,
 		python3,

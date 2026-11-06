@@ -2089,6 +2089,73 @@ static void cmd_blur_rect(struct control *control, int argc, char **argv,
 	control_reply_ok(control, argv[0]);
 }
 
+/*
+ * frame_stats [output]
+ *
+ * What the renderer counted for this output: the effect draws it had to skip
+ * and, the one a scenario asserts on, `fx_bytes` — the bytes of effect images
+ * it still holds. The images go back after a run of frames in which no effect
+ * asked for them (FX_RELEASE_AFTER_DISABLED_FRAMES), so a scenario that turns
+ * every effect off and then renders that many frames sees this number reach 0:
+ * that is the "no cost when the effects are off" half of the guarantee, the
+ * pixels being the other half.
+ */
+static void cmd_frame_stats(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc > 2) {
+		control_reply_err(control, argv[0], "usage: %s [output]", argv[0]);
+		return;
+	}
+	struct output *match = NULL;
+	wl_list_for_each(match, &wm->outputs, link) {
+		if (argc == 1 || strcmp(match->wlr_output->name, argv[1]) == 0) {
+			break;
+		}
+		match = NULL;
+	}
+	if (match == NULL) {
+		control_reply_err(control, argv[0], "no output %s",
+			argc == 1 ? "" : argv[1]);
+		return;
+	}
+
+	struct wlr_frame_stats *stats = wlr_output_frame_stats(match->wlr_output);
+	if (stats == NULL) {
+		control_reply_err(control, argv[0], "no statistics for %s",
+			match->wlr_output->name);
+		return;
+	}
+
+	// The effect nodes this compositor is holding. `fx_bytes` says whether the
+	// renderer still keeps images for them, which is a different question: a
+	// node left in the tree draws nothing and holds no image at 0 passes, but
+	// it is an entry of the render list all the same, and the render list is
+	// what scanout is decided from. `set_effects` has to leave none behind.
+	int effect_nodes = 0;
+	struct client *client;
+	wl_list_for_each(client, &wm->clients, link) {
+		effect_nodes += (client->blur != NULL) + (client->shadow != NULL);
+	}
+	struct popup_watch *watch;
+	wl_list_for_each(watch, &wm->popup_watches, link) {
+		effect_nodes += watch->blur != NULL;
+	}
+	struct layer_surface *layer_surface;
+	wl_list_for_each(layer_surface, &wm->layer_surfaces, link) {
+		effect_nodes += layer_surface->blur != NULL;
+	}
+	effect_nodes += wm->blur_rect != NULL;
+
+	control_reply(control, "fx_bytes %zu\neffect_nodes %d\nblur_zero_radius %"
+		PRIu64 "\nblur_no_blend %" PRIu64 "\nshadow_no_node %" PRIu64
+		"\ncorner_no_round %" PRIu64 "\n",
+		stats->fx_bytes, effect_nodes, stats->blur_zero_radius,
+		stats->blur_no_blend, stats->shadow_no_node, stats->corner_no_round);
+	control_reply_ok(control, argv[0]);
+}
+
 /* Gives the focus to a client: its border turns blue, it goes to the top of the
  * stack, and every other border turns grey. 0 drops the focus entirely. */
 static void cmd_focus(struct control *control, int argc, char **argv, void *data) {
@@ -2463,6 +2530,7 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "perf_frame", cmd_perf_frame, &wm);
 	control_add_command(wm.control, "perf_stop", cmd_perf_stop, &wm);
 	control_add_command(wm.control, "corner_radii", cmd_corner_radii, &wm);
+	control_add_command(wm.control, "frame_stats", cmd_frame_stats, &wm);
 	control_add_command(wm.control, "output_transform", cmd_output_transform, &wm);
 	// The harness and the old scenarios say dump_framebuffer; a scenario written
 	// for this project should not have to
