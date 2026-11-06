@@ -236,6 +236,11 @@ struct wm {
 	// Whether a window's blur samples the cached backdrop instead of re-blurring
 	// every frame (`blur_cache <0|1>`), which is dwl's default for a tiled window
 	bool blur_cache;
+
+	// A blur node of its own, with nothing drawn over it (`blur_rect`): the blur
+	// of the backdrop is then what the output shows, so two renderers can be
+	// compared on the blur alone
+	struct wlr_scene_blur *blur_rect;
 };
 
 /* Destroys whatever exists, in the order wlroots wants: no listener may be left
@@ -2019,6 +2024,10 @@ static void cmd_blur_cache(struct control *control, int argc, char **argv,
 				enable);
 		}
 	}
+	if (wm->blur_rect != NULL) {
+		wlr_scene_blur_set_should_only_blur_bottom_layer(wm->blur_rect,
+			enable);
+	}
 	// A popup's blur samples the cache the same way a window's does
 	struct popup_watch *watch;
 	wl_list_for_each(watch, &wm->popup_watches, link) {
@@ -2027,6 +2036,55 @@ static void cmd_blur_cache(struct control *control, int argc, char **argv,
 				enable);
 		}
 	}
+
+	control_reply_ok(control, argv[0]);
+}
+
+/*
+ * blur_rect <x> <y> <w> <h>
+ * blur_rect off
+ *
+ * A blur node with nothing drawn over it. Every other blur here belongs to a
+ * window, a popup or a layer surface, and the surface is then composited over
+ * it — and that composition is where the two renderers legitimately disagree
+ * (docs/design-decisions/renderer-divergences.md, row 4), so a comparison of
+ * the blur itself needs a node nothing covers. The blur parameters come from
+ * `set_effects`, as they do for every other node.
+ */
+static void cmd_blur_rect(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (wm->blur_rect != NULL) {
+		wlr_scene_node_destroy(&wm->blur_rect->node);
+		wm->blur_rect = NULL;
+	}
+	if (argc == 2 && strcmp(argv[1], "off") == 0) {
+		control_reply_ok(control, argv[0]);
+		return;
+	}
+	if (argc != 5) {
+		control_reply_err(control, argv[0],
+			"usage: %s <x> <y> <w> <h> | off", argv[0]);
+		return;
+	}
+
+	int width = atoi(argv[3]), height = atoi(argv[4]);
+	if (width <= 0 || height <= 0) {
+		control_reply_err(control, argv[0], "%s: an empty rect", argv[0]);
+		return;
+	}
+	// Created last, so it lands above the wallpaper and above the windows that
+	// exist: it is the topmost thing in the scene on purpose
+	wm->blur_rect = wlr_scene_blur_create(&wm->scene->tree, width, height);
+	if (wm->blur_rect == NULL) {
+		control_reply_err(control, argv[0], "%s: no blur node", argv[0]);
+		return;
+	}
+	wlr_scene_node_set_position(&wm->blur_rect->node, atoi(argv[1]),
+		atoi(argv[2]));
+	wlr_scene_blur_set_should_only_blur_bottom_layer(wm->blur_rect,
+		wm->blur_cache);
 
 	control_reply_ok(control, argv[0]);
 }
@@ -2400,6 +2458,7 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "set_wallpaper", cmd_set_wallpaper, &wm);
 	control_add_command(wm.control, "kill_wallpaper", cmd_kill_wallpaper, &wm);
 	control_add_command(wm.control, "blur_cache", cmd_blur_cache, &wm);
+	control_add_command(wm.control, "blur_rect", cmd_blur_rect, &wm);
 	control_add_command(wm.control, "perf_start", cmd_perf_start, &wm);
 	control_add_command(wm.control, "perf_frame", cmd_perf_frame, &wm);
 	control_add_command(wm.control, "perf_stop", cmd_perf_stop, &wm);
