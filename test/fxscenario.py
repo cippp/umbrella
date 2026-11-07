@@ -26,12 +26,18 @@ class ScenarioError(Exception):
 
 
 class Channel:
-    """The control channel, read up to the OK or the ERR that ends a reply."""
+    """The control channel, read up to the OK or the ERR that ends a reply.
 
-    def __init__(self, path):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(20)
-        self.sock.connect(path)
+    Same protocol on both ends: the compositor listens and is connected to with a
+    path, a client connects to the harness and is accepted with a socket.
+    """
+
+    def __init__(self, path=None, sock=None):
+        if sock is None:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(20)
+            sock.connect(path)
+        self.sock = sock
         self.buffer = b""
 
     def command(self, line):
@@ -46,7 +52,7 @@ class Channel:
             reply, self.buffer = self.buffer.split(b"\n", 1)
             reply = reply.decode()
             if reply.startswith("ERR"):
-                raise ScenarioError("the compositor refused %r: %s" % (line, reply))
+                raise ScenarioError("the channel refused %r: %s" % (line, reply))
             if reply.startswith("OK "):
                 return lines
             lines.append(reply)
@@ -62,6 +68,12 @@ class Compositor:
         self.runtime = tempfile.mkdtemp()
         os.chmod(self.runtime, 0o700)
         self.control_path = os.path.join(self.runtime, "control.sock")
+        # The client's channel runs the other way round: this process listens and
+        # the client connects, so the socket exists before the client is spawned
+        # and there is nothing to retry
+        self.client_control_path = os.path.join(self.runtime, "client.sock")
+        self._client_listener = None
+        self.client_channel = None
 
         env = dict(os.environ)
         env["XDG_RUNTIME_DIR"] = self.runtime
@@ -108,6 +120,32 @@ class Compositor:
                 names.append(line.split()[1])
         return names
 
+    def spawn_client(self, command, control=False):
+        """Starts a client. With `control`, it gets the channel to this process
+        (`--control`), and `-c client_channel` talks to it."""
+        if control:
+            if self._client_listener is None:
+                self._client_listener = socket.socket(socket.AF_UNIX,
+                                                      socket.SOCK_STREAM)
+                self._client_listener.bind(self.client_control_path)
+                self._client_listener.listen(1)
+            command += " --control %s" % self.client_control_path
+        return self.ok("spawn_client %s" % command)
+
+    def client_channel_open(self):
+        """The channel to a spawned client, once it has connected. The client
+        connects on its own startup, so accepting is what waits for it."""
+        if self.client_channel is None:
+            if self._client_listener is None:
+                raise ScenarioError("no client was spawned with a control channel")
+            conn, _ = self._client_listener.accept()
+            conn.settimeout(20)
+            self.client_channel = Channel(sock=conn)
+        return self.client_channel
+
+    def client_command(self, line):
+        return self.client_channel_open().command(line)
+
     def _dump(self, command, output):
         self.capture_count += 1
         path = os.path.join(self.runtime, "capture-%d.ppm" % self.capture_count)
@@ -144,6 +182,9 @@ class Compositor:
         except subprocess.TimeoutExpired:
             self.process.kill()
             self.process.wait()
+        if self._client_listener is not None:
+            self._client_listener.close()
+            self._client_listener = None
         status = self.process.returncode
         self.log.close()
         tail = self.log_tail()

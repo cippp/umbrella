@@ -2,9 +2,10 @@
 """dwl's `tests/scenarios/surface_change.yaml`, run on fx-test — and the one dwl
 cannot write: the frame is captured *partially*.
 
-A translucent window is told to commit a buffer of another color (SIGUSR1, the
-`signal_client` command) and the next frame has to show the new content without
-anything else changing. Two failures are the point: damage too small (the window
+A translucent window is told to commit a buffer of another color, over the
+client's own control channel (`color c0303080`, answered when the compositor has
+read the commit), and the next frame has to show the new content without anything
+else changing. Two failures are the point: damage too small (the window
 does not refresh, or refreshes in part) and damage too large (blur and shadow
 recomputed over the whole screen).
 
@@ -58,8 +59,8 @@ INTERIOR = (150, 150, 300, 200)
 def main():
     with fx.Compositor(EXE, WIDTH, HEIGHT) as compositor:
         compositor.ok("set_effects blur 2 8 shadow 8 radius 12")
-        compositor.ok("spawn_client %s --size %dx%d --color 10101080"
-                      " --toggle c0303080" % (CLIENT, WIN_W, WIN_H))
+        compositor.spawn_client("%s --size %dx%d --color 10101080"
+                                % (CLIENT, WIN_W, WIN_H), control=True)
         compositor.ok("wait_mapped 1")
         compositor.ok("move 1 %d %d" % (WIN_X, WIN_Y))
 
@@ -68,12 +69,11 @@ def main():
         compositor.dump("-")
         before = compositor.dump("-")
 
-        # The client commits a buffer of another color; `commit` makes the
-        # command answer at that commit, not at a frame, so that the frame the
-        # partial capture renders is the one with the change's own damage. The
-        # wait is armed before the signal is sent: arming it afterwards races
-        # with the commit the signal causes, which can arrive in between
-        compositor.ok("signal_client 1 USR1 commit")
+        # The client commits a buffer of another color, and the command answers
+        # at the compositor's wl_display_sync() — after it has read the commit,
+        # so the frame the partial capture renders is the one with the change's
+        # own damage. No signal, no wait armed in advance, no race
+        compositor.client_command("color c0303080")
 
         partial = compositor.dump_partial("-")
         # And a complete frame of the same state, to compare the partial one with

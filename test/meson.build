@@ -7,6 +7,17 @@ test(
 	),
 )
 
+# The client's end of the same channel: a harness in this process, the library on
+# the other side of a real socket, and no wayland in either.
+test(
+	'control_client',
+	executable(
+		'test-control-client',
+		'test_control_client.c',
+		dependencies: control_client_dep,
+	),
+)
+
 # The compositor itself: it starts, answers on the channel and leaves when asked.
 # It builds a renderer, so it is in the gpu suite like the wlroots tests that do.
 sh = find_program('sh', native: true)

@@ -11,8 +11,7 @@
 #include <wlr/util/log.h>
 
 #include "control.h"
-
-#define CONTROL_MAX_ARGV 32
+#include "framing.h"
 
 struct control_command {
 	struct wl_list link;
@@ -100,29 +99,9 @@ void control_reply_err(struct control *control, const char *command,
 	control_reply(control, "ERR %s: %s\n", command, msg);
 }
 
-/* Splits in place: argv points into `line` and the spaces become terminators. */
-static int split(char *line, char **argv, int max) {
-	int argc = 0;
-	char *p = line;
-
-	while (*p != '\0' && argc < max) {
-		while (*p == ' ' || *p == '\t') {
-			*p++ = '\0';
-		}
-		if (*p == '\0') {
-			break;
-		}
-		argv[argc++] = p;
-		while (*p != '\0' && *p != ' ' && *p != '\t') {
-			p++;
-		}
-	}
-	return argc;
-}
-
 static void handle_line(struct control *control, char *line) {
 	char *argv[CONTROL_MAX_ARGV];
-	int argc = split(line, argv, CONTROL_MAX_ARGV);
+	int argc = control_split(line, argv, CONTROL_MAX_ARGV);
 	if (argc == 0) {
 		return; // an empty line is not a command and gets no reply
 	}

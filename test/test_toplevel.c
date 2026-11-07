@@ -70,6 +70,7 @@
 #include <wayland-client-core.h>
 #include <wayland-client-protocol.h>
 
+#include "control_client.h"
 #include "ext-background-effect-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
@@ -93,6 +94,7 @@ struct rect {
 };
 
 struct client {
+	const char *control_path;
 	struct wl_display *display;
 	struct wl_registry *registry;
 	struct wl_compositor *compositor;
@@ -162,6 +164,12 @@ struct client {
 	// Below the parent instead of over it, so the wallpaper is behind it: the
 	// backdrop a menu's own blur has to sample (dwl's --popup-outside)
 	bool popup_outside;
+
+	// The harness' end of the conversation (`--control`), and the reply that is
+	// waiting for the compositor to catch up with what this client just sent
+	struct control_client *control;
+	char reply_command[32];
+	bool reply_pending;
 };
 
 /* A signal handler cannot talk to Wayland, so it wakes the loop through a pipe:
@@ -309,6 +317,48 @@ static bool draw_solid(struct client *client, struct wl_surface *surface,
 static bool draw(struct client *client) {
 	return draw_solid(client, client->surface, client->width, client->height,
 		client->color, client->has_alpha);
+}
+
+/* --- the control channel ------------------------------------------------ */
+
+/* The reply to a command that changes what the window shows waits for this: the
+ * compositor answers a wl_display_sync() after it has read everything sent
+ * before it, the commit included. So "OK" means the change is in the
+ * compositor's hands, and a scenario never sleeps to wait for it. */
+static void handle_sync_done(void *data, struct wl_callback *callback,
+		uint32_t time) {
+	struct client *client = data;
+	wl_callback_destroy(callback);
+
+	if (!client->reply_pending) {
+		return;
+	}
+	client->reply_pending = false;
+	control_client_reply_ok(client->control, client->reply_command);
+	wl_display_flush(client->display);
+}
+
+static const struct wl_callback_listener sync_listener = {
+	.done = handle_sync_done,
+};
+
+static void redraw_and_reply(struct client *client, const char *command) {
+	if (!draw(client)) {
+		control_client_reply_err(client->control, command,
+			"cannot create the buffer");
+		return;
+	}
+
+	snprintf(client->reply_command, sizeof(client->reply_command), "%s", command);
+	client->reply_pending = true;
+	struct wl_callback *callback = wl_display_sync(client->display);
+	if (callback == NULL) {
+		client->reply_pending = false;
+		control_client_reply_err(client->control, command, "no sync callback");
+		return;
+	}
+	wl_callback_add_listener(callback, &sync_listener, client);
+	wl_display_flush(client->display);
 }
 
 /* The compositor's idea of how many device pixels a surface-local unit is worth.
@@ -623,6 +673,79 @@ static void create_popup(struct client *client) {
 	wl_surface_commit(client->popup_surface);
 }
 
+/* `color RRGGBB[AA]`: the window's content, committed at once. The one thing a
+ * scenario cannot do with a signal, because a signal carries no arguments. */
+static void handle_control_color(struct control_client *control, int argc,
+		char **argv, void *data) {
+	struct client *client = data;
+
+	uint32_t color = 0;
+	bool has_alpha = false;
+	if (argc != 2 || !parse_color(argv[1], &color, &has_alpha)) {
+		control_client_reply_err(control, argv[0], "usage: color RRGGBB[AA]");
+		return;
+	}
+	client->color = color;
+	client->has_alpha = has_alpha;
+	redraw_and_reply(client, argv[0]);
+}
+
+/* `region X,Y,W,H`: the blur region of ext-background-effect-v1, in surface-local
+ * coordinates, or 0,0,0,0 for "no effect" like --blur-region. */
+static void handle_control_region(struct control_client *control, int argc,
+		char **argv, void *data) {
+	struct client *client = data;
+
+	struct rect region = {0};
+	if (argc != 2 || !parse_rect(argv[1], &region)) {
+		control_client_reply_err(control, argv[0], "usage: region X,Y,W,H");
+		return;
+	}
+	if (client->bg_effect == NULL) {
+		control_client_reply_err(control, argv[0],
+			"the window has no background effect");
+		return;
+	}
+	apply_blur_region(client, region);
+	redraw_and_reply(client, argv[0]);
+}
+
+/* `popup show|hide`: the menu that covers the window. Its own configure is a
+ * roundtrip, so the reply says the request went out and a scenario waits for the
+ * compositor's count (`wait_popups`), not for a picture. */
+static void handle_control_popup(struct control_client *control, int argc,
+		char **argv, void *data) {
+	struct client *client = data;
+
+	if (argc != 2 || (strcmp(argv[1], "show") != 0
+			&& strcmp(argv[1], "hide") != 0)) {
+		control_client_reply_err(control, argv[0], "usage: popup show|hide");
+		return;
+	}
+	if (strcmp(argv[1], "show") == 0) {
+		if (client->popup == NULL) {
+			create_popup(client);
+		}
+	} else if (client->popup != NULL) {
+		destroy_popup(client);
+	}
+	wl_display_flush(client->display);
+	control_client_reply_ok(control, argv[0]);
+}
+
+/* `commit`: another buffer of the same colour, which is what a scenario needs
+ * when it wants the compositor to see a new frame of an unchanged state. */
+static void handle_control_commit(struct control_client *control, int argc,
+		char **argv, void *data) {
+	struct client *client = data;
+
+	if (argc != 1) {
+		control_client_reply_err(control, argv[0], "usage: commit");
+		return;
+	}
+	redraw_and_reply(client, argv[0]);
+}
+
 static void handle_sigusr1(int signal_number) {
 	(void)signal_number;
 	const char byte = 1;
@@ -676,6 +799,7 @@ int main(int argc, char **argv) {
 		.popup_height = DEFAULT_POPUP_HEIGHT,
 		.popup_color = DEFAULT_POPUP_COLOR,
 		.buffer_scale = 1,
+		.control_path = NULL,
 		.anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
 			| ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT,
 		.layer = ZWLR_LAYER_SHELL_V1_LAYER_TOP,
@@ -728,6 +852,8 @@ int main(int argc, char **argv) {
 		} else if (strcmp(argv[i], "--fractional-scale") == 0) {
 			// The compositor decides, as it does for a real client
 			client.wants_fractional_scale = true;
+		} else if (strcmp(argv[i], "--control") == 0 && i + 1 < argc) {
+			client.control_path = argv[++i];
 		} else if (strcmp(argv[i], "--anchor") == 0 && i + 1 < argc) {
 			if (!parse_anchor(argv[++i], &client.anchor)) {
 				fprintf(stderr, "test-toplevel: --anchor wants top-left|top-right|"
@@ -884,6 +1010,22 @@ int main(int argc, char **argv) {
 		wl_display_roundtrip(client.display);
 		create_popup(&client);
 	}
+	if (client.control_path != NULL) {
+		client.control = control_client_connect(client.control_path);
+		if (client.control == NULL) {
+			fprintf(stderr, "test-toplevel: cannot connect to the control "
+				"channel\n");
+			return 1;
+		}
+		control_client_add_command(client.control, "color",
+			handle_control_color, &client);
+		control_client_add_command(client.control, "region",
+			handle_control_region, &client);
+		control_client_add_command(client.control, "popup",
+			handle_control_popup, &client);
+		control_client_add_command(client.control, "commit",
+			handle_control_commit, &client);
+	}
 	if (client.has_popup || client.has_toggle) {
 		if (pipe(signal_pipe) < 0) {
 			fprintf(stderr, "test-toplevel: cannot create the signal pipe\n");
@@ -903,21 +1045,36 @@ int main(int argc, char **argv) {
 
 	// Stay connected: a scenario needs a mapped window, not a client that quits
 	while (true) {
-		struct pollfd fds[2] = {
+		// A negative fd is ignored by poll, so the array can be fixed-size and
+		// the two optional ones are simply absent when nothing asked for them
+		struct pollfd fds[3] = {
 			{ .fd = wl_display_get_fd(client.display), .events = POLLIN },
 			{ .fd = signal_pipe[0], .events = POLLIN },
+			{ .fd = client.control != NULL
+				? control_client_get_fd(client.control) : -1,
+			  // A reply the socket did not take whole waits for room, and the
+			  // way it finds out is here
+			  .events = POLLIN | (client.control != NULL
+				&& control_client_has_pending(client.control) ? POLLOUT : 0) },
 		};
 		if (wl_display_flush(client.display) < 0 && errno != EAGAIN) {
 			fprintf(stderr, "test-toplevel: the compositor went away\n");
 			return 1;
 		}
-		if (poll(fds, client.has_toggle ? 2 : 1, -1) < 0) {
+		if (poll(fds, 3, -1) < 0) {
 			if (errno == EINTR) {
 				continue;
 			}
 			return 1;
 		}
-		if (client.has_toggle && (fds[1].revents & POLLIN)) {
+		if (fds[2].revents & (POLLIN | POLLOUT)) {
+			if (fds[2].revents & POLLIN) {
+				control_client_read(client.control);
+			} else {
+				control_client_flush(client.control);
+			}
+		}
+		if (fds[1].revents & POLLIN) {
 			char bytes[16];
 			while (read(signal_pipe[0], bytes, sizeof(bytes)) > 0) {
 			}

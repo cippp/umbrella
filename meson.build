@@ -140,7 +140,7 @@ test_toplevel = executable(
 		fractional_scale_client_header,
 		fractional_scale_private_code,
 	],
-	dependencies: wayland_client_dep,
+	dependencies: [wayland_client_dep, control_client_dep],
 )
 
 subdir('test')
