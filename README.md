@@ -6,7 +6,7 @@ compositor with a control channel, built to make one effect measurable at a
 time.
 
 A scenario starts the compositor headless, drives it over a Unix socket
-(`set_effects`, `spawn_client`, `move`, `dump`, `perf_frame`, …), reads back the
+(`set_effects`, `spawn_client`, `move`, `animate`, `dump`, `perf_frame`, …), reads back the
 frames it captured and asserts on pixels. The scenarios are dwl's
 (`dwl/tests/scenarios`) ported one by one; what dwl cannot express — a partial
 capture, a second output, a window that changes its buffer — is a command here.

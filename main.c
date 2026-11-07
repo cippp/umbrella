@@ -31,6 +31,9 @@
 #include <wlr/backend/headless.h>
 #include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/allocator.h>
+#include <wlr/render/fx_effect.h>
+// wlr_renderer_is_gles2(): the animation pass exists on GLES2 only
+#include <wlr/render/gles2.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_compositor.h>
@@ -49,6 +52,8 @@
 #define DEFAULT_WIDTH 1280
 #define DEFAULT_HEIGHT 720
 #define DEFAULT_CONTROL "/tmp/fx-test-control.sock"
+// The open animation's length, in milliseconds
+#define DEFAULT_ANIMATION_MS 200
 
 // Focus is the only decoration this WM has, and it has to be visible in a
 // capture: the border of the focused window is blue, every other is grey.
@@ -140,6 +145,12 @@ struct client {
 	// set the object, so this compositor keeps no whole-surface blur of its own,
 	// and only a commit that changes this answer has to rebuild the decorations
 	bool has_effect_object;
+	// The open animation: a fade from black that the compositor drives while
+	// the slot stays on the window's node. The slot is removed at the end, so
+	// the window's last frame is the one it has without an animation
+	bool animation_running;
+	int64_t animation_start_ms;
+	int animation_duration_ms;
 	// A popup is a surface of its own above the window, so the compositor
 	// counts them for `wait_popups`: a scenario cannot see the client's state
 	struct wl_listener new_popup;
@@ -184,6 +195,15 @@ struct wm {
 	int next_client_id;
 	// The client id that has the focus, 0 for none
 	int focused;
+
+	// The open animation's program, compiled the first time a scenario asks for
+	// an animation: it needs the GLES2 renderer, and a renderer without it
+	// refuses instead of drawing nothing
+	struct wlr_fx_effect_shader *animation_shader;
+	// The clock the animations run on: the monotonic one, unless a scenario
+	// pins it with `animation_clock` so its frames land on a known progress
+	bool animation_clock_pinned;
+	int64_t animation_clock_ms;
 
 	// One spawn in flight at a time: its reply is sent when its window arrives
 	bool spawn_pending;
@@ -274,6 +294,9 @@ static void wm_fini(struct wm *wm) {
 	if (wm->allocator != NULL) {
 		wlr_allocator_destroy(wm->allocator);
 	}
+	// Before the renderer: the last reference deletes the GL program, and that
+	// needs the context the renderer owns
+	wlr_fx_effect_shader_unref(wm->animation_shader);
 	if (wm->renderer != NULL) {
 		wlr_renderer_destroy(wm->renderer);
 	}
@@ -297,9 +320,73 @@ static int env_int(const char *name, int fallback) {
 	return (int)parsed;
 }
 
+/* The open animation: the window fades in from black. At progress 1 this is the
+ * frame the window has with no animation at all, which is why the slot is taken
+ * off at that point instead of being drawn with a no-op program. */
+static const char *animation_source =
+	"vec4 window(vec2 uv) {\n"
+	"  vec4 src = umbriel_sample(uv);\n"
+	"  return vec4(src.rgb * umbriel_clamped_progress, src.a);\n"
+	"}\n";
+
+static int64_t animation_now(struct wm *wm) {
+	if (wm->animation_clock_pinned) {
+		return wm->animation_clock_ms;
+	}
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/* Moves every running animation to the current clock, and returns whether any is
+ * still running. The slot is the whole state: the scene draws it, and the
+ * compositor only keeps the progress. */
+static bool animation_update(struct wm *wm) {
+	if (wm->animation_shader == NULL) {
+		return false;
+	}
+
+	const int64_t now = animation_now(wm);
+	bool running = false;
+	struct client *client;
+	wl_list_for_each(client, &wm->clients, link) {
+		if (!client->animation_running) {
+			continue;
+		}
+
+		float progress = 1.0f;
+		if (client->animation_duration_ms > 0) {
+			progress = (float)(now - client->animation_start_ms) /
+				(float)client->animation_duration_ms;
+		}
+		if (progress < 0.0f) {
+			progress = 0.0f;
+		}
+		if (progress >= 1.0f) {
+			client->animation_running = false;
+			wlr_scene_node_set_animation(&client->group->node,
+				FX_SLOT_WINDOWS_IN, NULL, NULL);
+			continue;
+		}
+
+		struct fx_animation_parameters parameters = {0};
+		parameters.progress = progress;
+		parameters.linear_progress = progress;
+		wlr_scene_node_set_animation(&client->group->node, FX_SLOT_WINDOWS_IN,
+			wm->animation_shader, &parameters);
+		running = true;
+	}
+	return running;
+}
+
 static void handle_output_frame(struct wl_listener *listener, void *data) {
 	struct output *output = wl_container_of(listener, output, frame);
 	struct wm *wm = output->wm;
+
+	// Before the commit: the parameters have to be on the slot before the pass
+	// reads them, and setting them is what damages the window for this frame.
+	// The answer says whether another frame is needed.
+	const bool animating = animation_update(wm);
 
 	// The timer is read here, not right after the commit that filled it: the
 	// duration includes work the GPU may still have been doing when the commit
@@ -325,6 +412,14 @@ static void handle_output_frame(struct wl_listener *listener, void *data) {
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	wlr_scene_output_send_frame_done(output->scene_output, &now);
+
+	if (animating && !wm->animation_clock_pinned) {
+		// Setting the slot damaged the window, but this commit consumed that
+		// damage: without asking for the next frame the animation would stop
+		// at the frame it started on. A pinned clock changes nothing between
+		// frames, so a scenario drives those frames itself.
+		wlr_output_schedule_frame(output->wlr_output);
+	}
 }
 
 /*
@@ -2534,6 +2629,102 @@ static void cmd_set_effects(struct control *control, int argc, char **argv,
 	control_reply_ok(control, argv[0]);
 }
 
+/*
+ * animate [<id> open [duration_ms]]
+ *
+ * Starts the open animation on a mapped window: a fade from black over the
+ * duration (200 ms by default), driven by the animation clock. Nothing is
+ * answered later — the animation ends on its own, and the reply is the ACK that
+ * it started. The progress comes from the clock, so a scenario that pins it
+ * lands on the frame it asks for.
+ *
+ * With no arguments it reports what is animating right now. That is the only
+ * visible difference between "the animation ended" and "the program returns the
+ * frame unchanged at progress 1": a scenario that only compared captures could
+ * not tell them apart.
+ */
+static void cmd_animate(struct control *control, int argc, char **argv, void *data) {
+	struct wm *wm = data;
+
+	if (argc == 1) {
+		struct client *client;
+		wl_list_for_each(client, &wm->clients, link) {
+			if (client->animation_running) {
+				control_reply(control, "animation %d %d\n", client->id,
+					client->animation_duration_ms);
+			}
+		}
+		control_reply_ok(control, argv[0]);
+		return;
+	}
+	if (argc != 3 && argc != 4) {
+		control_reply_err(control, argv[0],
+			"usage: %s <id> open [duration_ms]", argv[0]);
+		return;
+	}
+	struct client *client = find_client(wm, atoi(argv[1]));
+	if (client == NULL) {
+		control_reply_err(control, argv[0], "no client %s", argv[1]);
+		return;
+	}
+	if (strcmp(argv[2], "open") != 0) {
+		control_reply_err(control, argv[0], "unknown animation: %s", argv[2]);
+		return;
+	}
+	if (wm->animation_shader == NULL) {
+		// The pass is GLES2-only, and a scenario says so rather than comparing
+		// frames that were never going to differ
+		control_reply_err(control, argv[0],
+			"the effects need the GLES2 renderer");
+		return;
+	}
+
+	int duration_ms = argc == 4 ? atoi(argv[3]) : DEFAULT_ANIMATION_MS;
+	if (duration_ms <= 0) {
+		control_reply_err(control, argv[0],
+			"the duration has to be at least 1 ms");
+		return;
+	}
+
+	client->animation_running = true;
+	client->animation_start_ms = animation_now(wm);
+	client->animation_duration_ms = duration_ms;
+
+	// The slot is set now, at progress 0, so the first frame after this is the
+	// start of the animation and not the window it will become.
+	struct fx_animation_parameters parameters = {0};
+	wlr_scene_node_set_animation(&client->group->node, FX_SLOT_WINDOWS_IN,
+		wm->animation_shader, &parameters);
+
+	control_reply_ok(control, argv[0]);
+}
+
+/*
+ * animation_clock <ms|now>
+ *
+ * Pins the clock the animations read, or goes back to the monotonic one with
+ * `now`. A pinned clock is what makes an animation testable: the same frame twice
+ * has the same progress, instead of the capture depending on how long the last
+ * command took. Pin it before `animate`, or the animation starts in the future
+ * and waits at 0.
+ */
+static void cmd_animation_clock(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 2) {
+		control_reply_err(control, argv[0], "usage: %s <ms|now>", argv[0]);
+		return;
+	}
+	if (strcmp(argv[1], "now") == 0) {
+		wm->animation_clock_pinned = false;
+	} else {
+		wm->animation_clock_pinned = true;
+		wm->animation_clock_ms = atoll(argv[1]);
+	}
+	control_reply_ok(control, argv[0]);
+}
+
 /* What the compositor thinks its outputs are. A scenario needs the size, and a
  * smoke test needs to see that the scene has an output at all. */
 static void cmd_outputs(struct control *control, int argc, char **argv, void *data) {
@@ -2597,6 +2788,20 @@ int main(int argc, char **argv) {
 		goto error_backend;
 	}
 	wlr_renderer_init_wl_display(wm.renderer, wm.display);
+
+	// The open animation's program, compiled here: an effect program needs the
+	// renderer's context, and the one the renderer just made current is still
+	// this thread's. There is no program on a renderer without the pass, and then
+	// `animate` refuses instead of drawing nothing.
+	if (wlr_renderer_is_gles2(wm.renderer)) {
+		wm.animation_shader = wlr_fx_effect_shader_create(wm.renderer,
+			FX_EFFECT_WINDOW, animation_source, "fx-test: open");
+		if (wm.animation_shader == NULL) {
+			wlr_log(WLR_ERROR, "fx-test: the open animation's program did not "
+				"build");
+			goto error_renderer;
+		}
+	}
 
 	wm.allocator = wlr_allocator_autocreate(wm.backend, wm.renderer);
 	if (wm.allocator == NULL) {
@@ -2709,6 +2914,8 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "wait_popups", cmd_wait_popups, &wm);
 	control_add_command(wm.control, "add_output", cmd_add_output, &wm);
 	control_add_command(wm.control, "set_effects", cmd_set_effects, &wm);
+	control_add_command(wm.control, "animate", cmd_animate, &wm);
+	control_add_command(wm.control, "animation_clock", cmd_animation_clock, &wm);
 	control_add_command(wm.control, "set_wallpaper", cmd_set_wallpaper, &wm);
 	control_add_command(wm.control, "kill_wallpaper", cmd_kill_wallpaper, &wm);
 	control_add_command(wm.control, "blur_cache", cmd_blur_cache, &wm);
