@@ -70,6 +70,24 @@ bg_effect_private_code = custom_target(
 	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+# wp-fractional-scale-v1 is staging too, and the test client speaks both sides of
+# its one event: the compositor sends a preferred scale (wlroots' own
+# `wlr_fractional_scale_manager_v1` is on the server side), and the client picks
+# a buffer scale from it, like a real toolkit.
+fractional_scale_xml = wl_protocol_dir / 'staging/fractional-scale/fractional-scale-v1.xml'
+fractional_scale_client_header = custom_target(
+	'fractional-scale-client-header',
+	input: fractional_scale_xml,
+	output: 'fractional-scale-v1-client-protocol.h',
+	command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+fractional_scale_private_code = custom_target(
+	'fractional-scale-private-code',
+	input: fractional_scale_xml,
+	output: 'fractional-scale-v1-protocol.c',
+	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
 # wlr-layer-shell is not an upstream wayland-protocols protocol: it lives in
 # wlroots, and this checkout has its XML (the copy dwl builds its client from is
 # the same file). Both sides are generated here: the client side like xdg-shell's
@@ -119,6 +137,8 @@ test_toplevel = executable(
 		layer_shell_private_code,
 		bg_effect_client_header,
 		bg_effect_private_code,
+		fractional_scale_client_header,
+		fractional_scale_private_code,
 	],
 	dependencies: wayland_client_dep,
 )

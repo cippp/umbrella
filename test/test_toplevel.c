@@ -10,6 +10,7 @@
  *                  [--popup-color RRGGBB[AA]] [--popup-size WxH]]
  *                 [--layer-shell [--anchor EDGE] [--margin N] [--layer L]]
  *                 [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]
+ *                 [--scale N] [--fractional-scale]
  *
  * `--layer-shell` makes it a layer-shell surface instead of a toplevel: a
  * notification or a panel, not a window. `--anchor top-right --margin 24
@@ -45,6 +46,12 @@
  * larger than the surface is clipped by the compositor, which is what the
  * cut-at-the-surface test watches.
  *
+ * `--scale N` draws the buffer at N pixels per surface-local unit, and
+ * `--fractional-scale` makes the compositor's preferred scale decide it, as a
+ * toolkit does: scale 1.5 becomes a buffer scale of 2. Everything else this
+ * client says stays in surface-local coordinates, which is what makes the two
+ * different: `--size` and `--blur-region` do not change when the scale does.
+ *
  * It exits on its own when the compositor goes away, so a scenario can kill the
  * compositor and be sure nothing is left behind.
  */
@@ -64,6 +71,7 @@
 #include <wayland-client-protocol.h>
 
 #include "ext-background-effect-v1-client-protocol.h"
+#include "fractional-scale-v1-client-protocol.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
@@ -104,6 +112,17 @@ struct client {
 	struct xdg_surface *xdg_surface;
 	struct xdg_toplevel *toplevel;
 	bool configured;
+
+	// The pixels per surface-local unit of every buffer this client attaches.
+	// It is 1 unless `--scale` says otherwise, and `--fractional-scale` makes the
+	// compositor's preferred scale decide it, the way a toolkit does
+	int buffer_scale;
+	bool wants_fractional_scale;
+	struct wp_fractional_scale_manager_v1 *fractional_manager;
+	struct wp_fractional_scale_v1 *fractional_scale;
+	// The first buffer has been committed: a preferred scale that arrives later
+	// has to be drawn with, and one that arrives earlier is drawn from already
+	bool mapped;
 
 	// A layer-shell surface instead of a toplevel, with where it goes
 	bool use_layer_shell;
@@ -250,6 +269,12 @@ static int create_shm_file(size_t size) {
  * and releasing it early would be a protocol error. */
 static bool draw_solid(struct client *client, struct wl_surface *surface,
 		int width, int height, uint32_t color, bool has_alpha) {
+	// width and height are surface-local: the buffer is in its own pixels, and
+	// the scale is what says how many of those there are per local unit
+	int scale = client->buffer_scale;
+	width *= scale;
+	height *= scale;
+
 	int stride = width * 4;
 	size_t size = (size_t)stride * (size_t)height;
 
@@ -274,6 +299,7 @@ static bool draw_solid(struct client *client, struct wl_surface *surface,
 	// The buffer holds the file open; the fd itself is not needed any more
 	close(fd);
 
+	wl_surface_set_buffer_scale(surface, scale);
 	wl_surface_attach(surface, buffer, 0, 0);
 	wl_surface_damage_buffer(surface, 0, 0, width, height);
 	wl_surface_commit(surface);
@@ -284,6 +310,31 @@ static bool draw(struct client *client) {
 	return draw_solid(client, client->surface, client->width, client->height,
 		client->color, client->has_alpha);
 }
+
+/* The compositor's idea of how many device pixels a surface-local unit is worth.
+ * A real toolkit picks the smallest integer buffer scale that is at least that,
+ * which is what makes 1.5 decide on 2, and redraws: the surface-local geometry
+ * does not change, only how many pixels there are per unit. */
+static void handle_preferred_scale(void *data,
+		struct wp_fractional_scale_v1 *fractional_scale, uint32_t scale) {
+	struct client *client = data;
+
+	int buffer_scale = (int)((scale + 119) / 120);
+	if (buffer_scale < 1) {
+		buffer_scale = 1;
+	}
+	if (buffer_scale == client->buffer_scale) {
+		return;
+	}
+	client->buffer_scale = buffer_scale;
+	if (client->mapped) {
+		draw(client);
+	}
+}
+
+static const struct wp_fractional_scale_v1_listener fractional_scale_listener = {
+	.preferred_scale = handle_preferred_scale,
+};
 
 /* Hands the region to the compositor: a rectangle of the surface, in its own
  * coordinates, or NULL for "no effect". The region is destroyed right after the
@@ -324,6 +375,10 @@ static void handle_global(void *data, struct wl_registry *registry, uint32_t nam
 			== 0) {
 		client->bg_effect_manager = wl_registry_bind(registry, name,
 			&ext_background_effect_manager_v1_interface, 1);
+	} else if (strcmp(interface, wp_fractional_scale_manager_v1_interface.name)
+			== 0) {
+		client->fractional_manager = wl_registry_bind(registry, name,
+			&wp_fractional_scale_manager_v1_interface, 1);
 	} else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
 		// 4 is where keyboard_interactivity comes from, which is the last
 		// version this client asks a question of
@@ -620,6 +675,7 @@ int main(int argc, char **argv) {
 		.popup_width = DEFAULT_POPUP_WIDTH,
 		.popup_height = DEFAULT_POPUP_HEIGHT,
 		.popup_color = DEFAULT_POPUP_COLOR,
+		.buffer_scale = 1,
 		.anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
 			| ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT,
 		.layer = ZWLR_LAYER_SHELL_V1_LAYER_TOP,
@@ -662,6 +718,16 @@ int main(int argc, char **argv) {
 			}
 		} else if (strcmp(argv[i], "--layer-shell") == 0) {
 			client.use_layer_shell = true;
+		} else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
+			client.buffer_scale = atoi(argv[++i]);
+			if (client.buffer_scale < 1) {
+				fprintf(stderr, "test-toplevel: --scale wants a positive"
+					" number\n");
+				return 1;
+			}
+		} else if (strcmp(argv[i], "--fractional-scale") == 0) {
+			// The compositor decides, as it does for a real client
+			client.wants_fractional_scale = true;
 		} else if (strcmp(argv[i], "--anchor") == 0 && i + 1 < argc) {
 			if (!parse_anchor(argv[++i], &client.anchor)) {
 				fprintf(stderr, "test-toplevel: --anchor wants top-left|top-right|"
@@ -708,8 +774,8 @@ int main(int argc, char **argv) {
 				" [--popup-outside] [--popup-color RRGGBB[AA]]"
 				" [--popup-size WxH]] [--layer-shell [--anchor EDGE]"
 				" [--margin N] [--layer L]]"
-				" [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]\n",
-				argv[0]);
+				" [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]"
+				" [--scale N] [--fractional-scale]\n", argv[0]);
 			return 1;
 		}
 	}
@@ -734,6 +800,18 @@ int main(int argc, char **argv) {
 	}
 
 	client.surface = wl_compositor_create_surface(client.compositor);
+	if (client.wants_fractional_scale) {
+		if (client.fractional_manager == NULL) {
+			fprintf(stderr,
+				"test-toplevel: no wp_fractional_scale_manager_v1\n");
+			return 1;
+		}
+		client.fractional_scale =
+			wp_fractional_scale_manager_v1_get_fractional_scale(
+				client.fractional_manager, client.surface);
+		wp_fractional_scale_v1_add_listener(client.fractional_scale,
+			&fractional_scale_listener, &client);
+	}
 	if (client.has_blur_region) {
 		if (client.bg_effect_manager == NULL) {
 			fprintf(stderr,
@@ -793,6 +871,7 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "test-toplevel: cannot create the buffer\n");
 		return 1;
 	}
+	client.mapped = true;
 	wl_display_flush(client.display);
 
 	printf("test-toplevel: mapped %dx%d\n", client.width, client.height);

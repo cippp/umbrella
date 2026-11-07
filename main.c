@@ -35,6 +35,7 @@
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_ext_background_effect_v1.h>
+#include <wlr/types/wlr_fractional_scale_v1.h>
 #include <wlr/types/wlr_layer_shell_v1.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_scene.h>
@@ -717,6 +718,20 @@ static bool surface_blur_region(struct wlr_surface *surface,
 	return true;
 }
 
+/* wp-fractional-scale-v1: the preferred scale is the output's, and it is said to
+ * every surface that exists when the output's scale changes (cmd_output_scale)
+ * and to every surface that appears after it. wlroots remembers the scale of a
+ * surface it has seen, but a client that binds the object later starts from
+ * nothing, so this is called on each commit — notify_scale() does nothing when
+ * the value has not moved. */
+static void notify_preferred_scale(struct wm *wm, struct wlr_surface *surface) {
+	if (wl_list_empty(&wm->outputs)) {
+		return;
+	}
+	struct output *output = wl_container_of(wm->outputs.next, output, link);
+	wlr_fractional_scale_v1_notify_scale(surface, output->wlr_output->scale);
+}
+
 static void client_apply_effects(struct client *client) {
 	struct wm *wm = client->wm;
 	struct wlr_surface *surface = client->toplevel->base->surface;
@@ -1160,6 +1175,10 @@ static void handle_new_toplevel(struct wl_listener *listener, void *data) {
 	client->initial_commit_added = true;
 	wl_list_insert(&wm->clients, &client->link);
 
+	// Before the client's first commit, so its first buffer is already the size
+	// the preferred scale asks for
+	notify_preferred_scale(wm, toplevel->base->surface);
+
 	wlr_log(WLR_DEBUG, "fx-test: client %d", client->id);
 
 	if (!wm->spawn_pending) {
@@ -1446,6 +1465,7 @@ static void handle_new_layer_surface(struct wl_listener *listener, void *data) {
 	layer_surface->destroy.notify = handle_layer_surface_destroy;
 	wl_signal_add(&ls->events.destroy, &layer_surface->destroy);
 	wl_list_insert(&wm->layer_surfaces, &layer_surface->link);
+	notify_preferred_scale(wm, ls->surface);
 
 	// The blur comes first: it ends up below the surface's own content
 	layer_surface_apply_effects(layer_surface);
@@ -1839,6 +1859,71 @@ static void cmd_output_transform(struct control *control, int argc, char **argv,
 		wlr_scene_output_damage(output->scene_output, &whole);
 		pixman_region32_fini(&whole);
 	}
+
+	control_reply_ok(control, argv[0]);
+}
+
+static void mark_blur_caches_dirty(struct wm *wm);
+
+/* The device pixels one logical unit of the output is worth. Everything this
+ * compositor is configured with — a window's size, a corner radius, a blur
+ * region — is in logical coordinates, and the capture is made of device pixels,
+ * so this is what a scenario sets to make the two differ. Fractional on purpose:
+ * 1.5 is the scale a high-density screen asks for, and it is where a truncation
+ * shows as a corner that is a pixel short. */
+static void cmd_output_scale(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 2) {
+		control_reply_err(control, argv[0], "usage: output_scale <scale>");
+		return;
+	}
+	char *end = NULL;
+	double scale = strtod(argv[1], &end);
+	if (end == argv[1] || *end != '\0' || scale < 0.5 || scale > 4.0) {
+		control_reply_err(control, argv[0], "%s is not a scale between 0.5 and 4",
+			argv[1]);
+		return;
+	}
+
+	struct output *output;
+	wl_list_for_each(output, &wm->outputs, link) {
+		struct wlr_output_state state;
+		wlr_output_state_init(&state);
+		wlr_output_state_set_scale(&state, scale);
+		if (!wlr_output_commit_state(output->wlr_output, &state)) {
+			wlr_output_state_finish(&state);
+			control_reply_err(control, argv[0], "%s: the scale was rejected",
+				output->wlr_output->name);
+			return;
+		}
+		wlr_output_state_finish(&state);
+
+		// Every logical coordinate lands on a different device pixel now
+		pixman_region32_t whole;
+		pixman_region32_init_rect(&whole, 0, 0, output->wlr_output->width,
+			output->wlr_output->height);
+		wlr_scene_output_damage(output->scene_output, &whole);
+		pixman_region32_fini(&whole);
+	}
+
+	// The clients that asked get told, the way a real compositor tells them: the
+	// preferred scale is the output's, and the client picks its buffer scale
+	// from it (test-toplevel's --fractional-scale)
+	struct client *client;
+	wl_list_for_each(client, &wm->clients, link) {
+		wlr_fractional_scale_v1_notify_scale(
+			client->toplevel->base->surface, scale);
+	}
+	struct layer_surface *layer_surface;
+	wl_list_for_each(layer_surface, &wm->layer_surfaces, link) {
+		wlr_fractional_scale_v1_notify_scale(
+			layer_surface->layer_surface->surface, scale);
+	}
+
+	// The cached backdrop is a texture of a size it no longer has
+	mark_blur_caches_dirty(wm);
 
 	control_reply_ok(control, argv[0]);
 }
@@ -2652,6 +2737,11 @@ int main(int argc, char **argv) {
 		goto error_allocator;
 	}
 
+	// wp-fractional-scale-v1: the client speaks it, and the preferred scale it
+	// hears is the one output_scale sets. Without this global a client that asks
+	// for it has nothing to bind
+	(void)wlr_fractional_scale_manager_v1_create(wm.display, 1);
+
 	wm.new_output.notify = handle_new_output;
 	wl_signal_add(&wm.backend->events.new_output, &wm.new_output);
 	wm.new_output_added = true;
@@ -2690,6 +2780,7 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "corner_radii", cmd_corner_radii, &wm);
 	control_add_command(wm.control, "frame_stats", cmd_frame_stats, &wm);
 	control_add_command(wm.control, "output_transform", cmd_output_transform, &wm);
+	control_add_command(wm.control, "output_scale", cmd_output_scale, &wm);
 	// The harness and the old scenarios say dump_framebuffer; a scenario written
 	// for this project should not have to
 	control_add_command(wm.control, "dump_framebuffer", cmd_dump, &wm);
