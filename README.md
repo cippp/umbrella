@@ -35,6 +35,13 @@ numbers. A single scenario runs the same way:
 meson test -C build shadow_falloff --verbose
 ```
 
+CI runs the same suite on a hosted runner (`.github/workflows/ci.yml`): the
+wlroots fork is built from its own repository with the uninstalled pkg-config
+files, and the tests run on llvmpipe with `WLR_RENDERER_FORCE_SOFTWARE`, GLES2
+only — the Vulkan renderer will not start without a DRM node that matches a
+Vulkan device. It needs the `WLROOTS_DEPLOY_KEY` secret, a read-only deploy key
+of the fork; the job says so by name when it is missing.
+
 The project documentation — the effects' architecture, the scenarios' intent,
 the numbers they measure and the decisions behind them — lives in the umbrella
 repository [`cippp/dwl2`](https://github.com/cippp/dwl2), under `docs/`.

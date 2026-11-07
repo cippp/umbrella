@@ -1,0 +1,120 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  headless:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # This project is built against the wlroots fork, not against the distro's
+      # wlroots: the effects, the protocol and wlr_scene_decoration only exist
+      # there. Locally `subprojects/wlroots` is a symlink to the sibling
+      # checkout; on a runner the fork comes from its own repository. The
+      # default GITHUB_TOKEN is scoped to this repository, so it cannot read the
+      # fork: this job uses a deploy key, read-only on that repository, and says
+      # so when it is missing instead of failing later with "Repository not
+      # found".
+      - name: Check for the key that can read the wlroots fork
+        env:
+          KEY: ${{ secrets.WLROOTS_DEPLOY_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::WLROOTS_DEPLOY_KEY is not set. The wlroots fork is" \
+              "private and the default GITHUB_TOKEN only reads this repository." \
+              "Add a read-only deploy key of dwl2-wlroots as a repository" \
+              "secret, or make the fork public."
+            exit 1
+          fi
+
+      - name: Check out the wlroots fork
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/dwl2-wlroots
+          ref: cippp
+          path: .wlroots-fork
+          ssh-key: ${{ secrets.WLROOTS_DEPLOY_KEY }}
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config python3 \
+            libwayland-dev wayland-protocols libpixman-1-dev libdrm-dev \
+            libxkbcommon-dev libinput-dev libudev-dev libseat-dev \
+            libdisplay-info-dev libliftoff-dev libegl-dev libgles-dev \
+            libgbm-dev libvulkan-dev glslang-tools hwdata \
+            libgl1-mesa-dri mesa-vulkan-drivers \
+            libffi-dev libexpat1-dev libxml2-dev libpcre2-dev
+
+      # The fork's minimums are above the distro packages (wayland 1.24,
+      # libdrm 2.4.134, xkbcommon 1.8, pixman 0.46) and the pinned
+      # libxkbcommon fallback wants Meson 1.4, which the runner has as 1.3.2 —
+      # a bare `pip install meson` is a no-op, pip calls the distro package
+      # satisfied.
+      - name: Newer Meson
+        run: |
+          sudo python3 -m pip install --break-system-packages --upgrade \
+            "meson>=1.4.0"
+          meson --version
+
+      # forcefallback because a plain setup inside the fork sets
+      # wrap_mode=nodownload and stops at the distro packages that are too old.
+      # XWayland off: the fork is configured with forcefallback, which refuses
+      # the system `xwayland` and looks for an `xserver` wrap the fork does not
+      # ship. No scenario here drives an X11 client.
+      - name: Build wlroots
+        run: |
+          meson setup wlroots-build .wlroots-fork \
+            --wrap-mode=forcefallback -Dlibdrm:intel=disabled \
+            -Dxwayland=disabled -Dexamples=false -Dtests=false
+          meson compile -C wlroots-build
+
+      # The uninstalled pkg-config files point into the build tree, so nothing
+      # is installed and no prefix has to be cleaned between runs.
+      - name: Build fx-test
+        run: |
+          export PKG_CONFIG_PATH="$PWD/wlroots-build/meson-uninstalled"
+          meson setup build
+          meson compile -C build
+
+      # GLES2 with WLR_RENDERER_FORCE_SOFTWARE keeps drm_fd at -1, and the only
+      # allocator that can then feed a GL renderer is udmabuf: wlroots turns
+      # memfds into dmabufs through /dev/udmabuf. Load the module and check the
+      # node here, with a name, rather than letting the scenarios die later at
+      # "couldn't create allocator".
+      - name: Software dmabuf device
+        run: |
+          sudo modprobe udmabuf
+          ls -l /dev/udmabuf
+
+      # The whole suite is under the `gpu` tag (a capture needs a renderer), so
+      # `--no-suite gpu` would run only the two channel tests and mean nothing.
+      # A hosted runner has no /dev/dri: FORCE_SOFTWARE takes wlroots' drm_fd < 0
+      # path, which asks EGL for llvmpipe, and LIBGL_ALWAYS_SOFTWARE keeps any
+      # other GL user on the same device.
+      #
+      # Renderer: gles2 only. The Vulkan renderer refuses to start without a DRM
+      # node that matches a Vulkan device ("Could not match drm and vulkan
+      # device" — lavapipe has none), so the Vulkan half of the suite would fail
+      # at startup on every run, not on an assertion.
+      - name: Suite (headless, llvmpipe)
+        env:
+          WLR_RENDERER_FORCE_SOFTWARE: "1"
+          WLR_RENDERER: gles2
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: meson test -C build -k 0 --print-errorlogs
+
+      - name: Failure log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: meson-logs-${{ github.run_id }}
+          path: |
+            build/meson-logs/testlog.txt
+          if-no-files-found: ignore
+          retention-days: 7
