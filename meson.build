@@ -52,6 +52,24 @@ xdg_shell_private_code = custom_target(
 	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+# ext-background-effect-v1 is an upstream staging protocol. Only the client
+# side is generated here: the compositor gets it from wlroots (the server code is
+# inside libwlroots and the API is its `wlr_ext_background_effect_manager_v1`),
+# while the test client has to speak the protocol itself.
+bg_effect_xml = wl_protocol_dir / 'staging/ext-background-effect/ext-background-effect-v1.xml'
+bg_effect_client_header = custom_target(
+	'ext-background-effect-client-header',
+	input: bg_effect_xml,
+	output: 'ext-background-effect-v1-client-protocol.h',
+	command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+bg_effect_private_code = custom_target(
+	'ext-background-effect-private-code',
+	input: bg_effect_xml,
+	output: 'ext-background-effect-v1-protocol.c',
+	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
 # wlr-layer-shell is not an upstream wayland-protocols protocol: it lives in
 # wlroots, and this checkout has its XML (the copy dwl builds its client from is
 # the same file). Both sides are generated here: the client side like xdg-shell's
@@ -99,6 +117,8 @@ test_toplevel = executable(
 		xdg_shell_private_code,
 		layer_shell_client_header,
 		layer_shell_private_code,
+		bg_effect_client_header,
+		bg_effect_private_code,
 	],
 	dependencies: wayland_client_dep,
 )

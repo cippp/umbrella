@@ -9,6 +9,7 @@
  *                 [--popup [--popup-toggle] [--popup-outside]
  *                  [--popup-color RRGGBB[AA]] [--popup-size WxH]]
  *                 [--layer-shell [--anchor EDGE] [--margin N] [--layer L]]
+ *                 [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]
  *
  * `--layer-shell` makes it a layer-shell surface instead of a toplevel: a
  * notification or a panel, not a window. `--anchor top-right --margin 24
@@ -35,6 +36,15 @@
  * edge, so what is behind it is the wallpaper and not the window's own content:
  * that is the popup whose blur the compositor draws.
  *
+ * `--blur-region` is the client's half of ext-background-effect-v1: the window
+ * asks the compositor to blur the backdrop of a rectangle of its own surface
+ * (surface-local, as the protocol says) and draws nothing different. The
+ * compositor applies it by hand — `fx-test/main.c` sizes the blur node from the
+ * region — and a region of width or height 0 is the way to ask for no effect at
+ * all, which is what `--blur-region-toggle 0,0,0,0` commits on SIGUSR1. A region
+ * larger than the surface is clipped by the compositor, which is what the
+ * cut-at-the-surface test watches.
+ *
  * It exits on its own when the compositor goes away, so a scenario can kill the
  * compositor and be sure nothing is left behind.
  */
@@ -53,6 +63,7 @@
 #include <wayland-client-core.h>
 #include <wayland-client-protocol.h>
 
+#include "ext-background-effect-v1-client-protocol.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
@@ -67,6 +78,12 @@
 // Opaque red, like dwl's menu in its scenarios
 #define DEFAULT_POPUP_COLOR 0xffff0000
 
+// A rectangle in surface-local coordinates; used for the blur region, where a
+// width or a height of 0 means "no effect"
+struct rect {
+	int x, y, width, height;
+};
+
 struct client {
 	struct wl_display *display;
 	struct wl_registry *registry;
@@ -74,6 +91,15 @@ struct client {
 	struct wl_shm *shm;
 	struct xdg_wm_base *wm_base;
 	struct zwlr_layer_shell_v1 *layer_shell;
+	// The background-effect object of the window's surface: it is what carries
+	// the blur region to the compositor, and only the window has one (the rest
+	// of the effect is the compositor's decision, see main.c)
+	struct ext_background_effect_manager_v1 *bg_effect_manager;
+	struct ext_background_effect_surface_v1 *bg_effect;
+	struct rect blur_region;
+	struct rect blur_region_toggle;
+	bool has_blur_region;
+	bool has_blur_region_toggle;
 	struct wl_surface *surface;
 	struct xdg_surface *xdg_surface;
 	struct xdg_toplevel *toplevel;
@@ -259,6 +285,29 @@ static bool draw(struct client *client) {
 		client->color, client->has_alpha);
 }
 
+/* Hands the region to the compositor: a rectangle of the surface, in its own
+ * coordinates, or NULL for "no effect". The region is destroyed right after the
+ * call on purpose — the protocol says the request copies it, and a scenario that
+ * changes the region twice would otherwise leak one wl_region per change. */
+static void apply_blur_region(struct client *client, struct rect region) {
+	if (client->bg_effect == NULL) {
+		return;
+	}
+	if (region.width <= 0 || region.height <= 0) {
+		ext_background_effect_surface_v1_set_blur_region(client->bg_effect,
+			NULL);
+		return;
+	}
+	struct wl_region *wl_region = wl_compositor_create_region(client->compositor);
+	if (wl_region == NULL) {
+		return;
+	}
+	wl_region_add(wl_region, region.x, region.y, region.width, region.height);
+	ext_background_effect_surface_v1_set_blur_region(client->bg_effect,
+		wl_region);
+	wl_region_destroy(wl_region);
+}
+
 static void handle_global(void *data, struct wl_registry *registry, uint32_t name,
 		const char *interface, uint32_t version) {
 	struct client *client = data;
@@ -271,6 +320,10 @@ static void handle_global(void *data, struct wl_registry *registry, uint32_t nam
 		client->wm_base = wl_registry_bind(registry, name,
 			&xdg_wm_base_interface, 1);
 		xdg_wm_base_add_listener(client->wm_base, &wm_base_listener, client);
+	} else if (strcmp(interface, ext_background_effect_manager_v1_interface.name)
+			== 0) {
+		client->bg_effect_manager = wl_registry_bind(registry, name,
+			&ext_background_effect_manager_v1_interface, 1);
 	} else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
 		// 4 is where keyboard_interactivity comes from, which is the last
 		// version this client asks a question of
@@ -301,6 +354,35 @@ static bool parse_size(const char *value, int *width, int *height) {
 	}
 	*width = (int)w;
 	*height = (int)h;
+	return true;
+}
+
+/* X,Y,W,H. Zero is allowed for the width or the height: an empty region is how a
+ * client asks for the effect to go away, and a scenario uses it as the "no
+ * effect" half of a comparison. */
+static bool parse_rect(const char *value, struct rect *rect) {
+	char *end = NULL;
+	long fields[4];
+	for (int i = 0; i < 4; i++) {
+		fields[i] = strtol(value, &end, 10);
+		if (end == value) {
+			return false;
+		}
+		if (i < 3) {
+			if (*end != ',') {
+				return false;
+			}
+			value = end + 1;
+		}
+	}
+	if (*end != '\0' || fields[2] < 0 || fields[3] < 0 ||
+			fields[2] > 16384 || fields[3] > 16384) {
+		return false;
+	}
+	rect->x = (int)fields[0];
+	rect->y = (int)fields[1];
+	rect->width = (int)fields[2];
+	rect->height = (int)fields[3];
 	return true;
 }
 
@@ -499,6 +581,16 @@ static void handle_sigusr1(int signal_number) {
  * to the other colour and commit a full buffer of it (`--toggle`), which is the
  * new content the compositor has to damage. */
 static bool apply_toggle(struct client *client) {
+	if (client->has_blur_region_toggle) {
+		// The two regions trade places, like the two colours: the same signal
+		// gives a scenario a second region and then the first one back
+		struct rect current = client->blur_region;
+		client->blur_region = client->blur_region_toggle;
+		client->blur_region_toggle = current;
+		apply_blur_region(client, client->blur_region);
+		// The commit is what carries the new region to the compositor
+		return draw(client);
+	}
 	if (client->popup_toggle) {
 		// Opening and closing it: what it covered is damaged back to what was
 		// underneath, which is what a scenario compares
@@ -589,6 +681,21 @@ int main(int argc, char **argv) {
 					"top|overlay\n");
 				return 1;
 			}
+		} else if (strcmp(argv[i], "--blur-region") == 0 && i + 1 < argc) {
+			if (!parse_rect(argv[++i], &client.blur_region)) {
+				fprintf(stderr, "test-toplevel: --blur-region wants X,Y,W,H\n");
+				return 1;
+			}
+			client.has_blur_region = true;
+		} else if (strcmp(argv[i], "--blur-region-toggle") == 0 && i + 1 < argc) {
+			if (!parse_rect(argv[++i], &client.blur_region_toggle)) {
+				fprintf(stderr,
+					"test-toplevel: --blur-region-toggle wants X,Y,W,H\n");
+				return 1;
+			}
+			client.has_blur_region_toggle = true;
+			// The pipe and the loop poll are the ones the colour toggle uses
+			client.has_toggle = true;
 		} else if (strcmp(argv[i], "--popup-size") == 0 && i + 1 < argc) {
 			if (!parse_size(argv[++i], &client.popup_width,
 					&client.popup_height)) {
@@ -600,7 +707,9 @@ int main(int argc, char **argv) {
 				" [--toggle RRGGBB[AA]] [--popup [--popup-toggle]"
 				" [--popup-outside] [--popup-color RRGGBB[AA]]"
 				" [--popup-size WxH]] [--layer-shell [--anchor EDGE]"
-				" [--margin N] [--layer L]]\n", argv[0]);
+				" [--margin N] [--layer L]]"
+				" [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]\n",
+				argv[0]);
 			return 1;
 		}
 	}
@@ -625,6 +734,18 @@ int main(int argc, char **argv) {
 	}
 
 	client.surface = wl_compositor_create_surface(client.compositor);
+	if (client.has_blur_region) {
+		if (client.bg_effect_manager == NULL) {
+			fprintf(stderr,
+				"test-toplevel: no ext_background_effect_manager_v1\n");
+			return 1;
+		}
+		client.bg_effect = ext_background_effect_manager_v1_get_background_effect(
+			client.bg_effect_manager, client.surface);
+		// Before the first commit: the region is part of the state that one
+		// carries, so the compositor has it from the frame that maps the window
+		apply_blur_region(&client, client.blur_region);
+	}
 	if (client.use_layer_shell) {
 		// A notification or a panel: the surface is placed by the compositor
 		// from the anchor and the margin, and its size is the one asked for

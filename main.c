@@ -34,6 +34,7 @@
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_ext_background_effect_v1.h>
 #include <wlr/types/wlr_layer_shell_v1.h>
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_scene.h>
@@ -134,6 +135,12 @@ struct client {
 
 	bool mapped;
 	unsigned commit_count;
+	// The effect state of the last commit the decorations were built from: a
+	// blur region is part of the surface state, so it arrives with a commit,
+	// and only a commit that changes it has to rebuild them
+	struct wlr_box blur_region;
+	bool blur_region_set;
+	bool has_effect_object;
 	// A popup is a surface of its own above the window, so the compositor
 	// counts them for `wait_popups`: a scenario cannot see the client's state
 	struct wl_listener new_popup;
@@ -680,6 +687,36 @@ static void wm_set_focus(struct wm *wm, int id) {
  * blur is lowered below the shadow: the blur then samples the backdrop and not
  * the shadow, which is what makes a capture of a blurred window mean the same
  * thing in both compositors. */
+/* The blur region a surface asked for, as a box in the surface's own
+ * coordinates; false when there is no effect object on the surface or the client
+ * asked for an empty region. wlroots already clipped the region to the surface
+ * size at commit (the protocol says it must), so what comes out of here is
+ * inside the surface and needs no clipping of its own. */
+static bool surface_blur_region(struct wlr_surface *surface,
+		struct wlr_box *box) {
+	const struct wlr_ext_background_effect_surface_v1_state *state =
+		wlr_ext_background_effect_v1_get_surface_state(surface);
+	if (state == NULL) {
+		return false;
+	}
+	// pixman's accessors are not const-clean, and the state is what the
+	// compositor reads, not what it writes
+	pixman_box32_t *extents =
+		pixman_region32_extents((pixman_region32_t *)&state->blur_region);
+	int width = extents->x2 - extents->x1;
+	int height = extents->y2 - extents->y1;
+	if (width <= 0 || height <= 0) {
+		return false;
+	}
+	*box = (struct wlr_box) {
+		.x = extents->x1,
+		.y = extents->y1,
+		.width = width,
+		.height = height,
+	};
+	return true;
+}
+
 static void client_apply_effects(struct client *client) {
 	struct wm *wm = client->wm;
 	struct wlr_surface *surface = client->toplevel->base->surface;
@@ -722,14 +759,36 @@ static void client_apply_effects(struct client *client) {
 	}
 
 	if (wm->blur_passes > 0 && wm->blur_radius > 0) {
-		client->blur = wlr_scene_blur_create(client->group, width, height);
-		// Below the shadow, as in dwl: a blur that sampled the shadow would blur
-		// the window's own shadow into its backdrop
-		wlr_scene_node_lower_to_bottom(&client->blur->node);
-		// With the cache on, the window samples the cached backdrop; without it,
-		// the scene below it, frame by frame
-		wlr_scene_blur_set_should_only_blur_bottom_layer(client->blur,
-			wm->blur_cache);
+		// ext-background-effect-v1: the client says which rectangle of its own
+		// surface wants a blurred backdrop, and this WM does what F3 will move
+		// into wlroots — one node, the size of that rectangle, behind the
+		// window. A surface with the object but an empty region asked for no
+		// effect, so it gets no node at all: the node is the effect.
+		//
+		// The whole surface is the default, which is what every other scenario
+		// draws and what a window without the protocol keeps.
+		struct wlr_box region;
+		bool region_set = surface_blur_region(surface, &region);
+		bool has_effect = wlr_ext_background_effect_v1_get_surface_state(surface)
+			!= NULL;
+		if (!has_effect || region_set) {
+			client->blur = wlr_scene_blur_create(client->group,
+				region_set ? region.width : width,
+				region_set ? region.height : height);
+		}
+		if (client->blur != NULL) {
+			// Below the shadow, as in dwl: a blur that sampled the shadow would
+			// blur the window's own shadow into its backdrop
+			wlr_scene_node_lower_to_bottom(&client->blur->node);
+			if (region_set) {
+				wlr_scene_node_set_position(&client->blur->node, region.x,
+					region.y);
+			}
+			// With the cache on, the window samples the cached backdrop; without
+			// it, the scene below it, frame by frame
+			wlr_scene_blur_set_should_only_blur_bottom_layer(client->blur,
+				wm->blur_cache);
+		}
 	}
 
 	// Above the blur (a frame that is part of the backdrop makes no sense) and
@@ -975,6 +1034,29 @@ static void handle_client_commit(struct wl_listener *listener, void *data) {
 	struct wm *wm = client->wm;
 
 	client->commit_count++;
+
+	// A new blur region is what a commit makes current, so this is where the
+	// node follows it — but only when it really changed: the decorations are
+	// destroyed and rebuilt, and a client commits on every frame it draws
+	if (client->mapped) {
+		struct wlr_box region;
+		bool region_set = surface_blur_region(
+			client->toplevel->base->surface, &region);
+		bool has_effect = wlr_ext_background_effect_v1_get_surface_state(
+			client->toplevel->base->surface) != NULL;
+		bool changed = has_effect != client->has_effect_object ||
+			region_set != client->blur_region_set ||
+			(region_set && (region.x != client->blur_region.x ||
+			region.y != client->blur_region.y ||
+			region.width != client->blur_region.width ||
+			region.height != client->blur_region.height));
+		if (changed) {
+			client->has_effect_object = has_effect;
+			client->blur_region_set = region_set;
+			client->blur_region = region;
+			client_apply_effects(client);
+		}
+	}
 	if (wm->commit_wait == client->id &&
 			client->commit_count > wm->commit_wait_count) {
 		wm->commit_wait = 0;
@@ -1148,12 +1230,26 @@ static void layer_surface_update_blur(struct layer_surface *layer_surface) {
 	if (layer_surface->blur == NULL) {
 		return;
 	}
-	int width = layer_surface->layer_surface->surface->current.width;
-	int height = layer_surface->layer_surface->surface->current.height;
+	struct wlr_surface *surface = layer_surface->layer_surface->surface;
+	int width = surface->current.width;
+	int height = surface->current.height;
 	if (width <= 0 || height <= 0) {
 		return;
 	}
+	// A notification can ask for a background effect too, with the same protocol
+	// and the same rule: the region is the node, and no region means the whole
+	// surface (layer surfaces have no effect object of their own, so this is the
+	// path a scenario uses when it wants the effect on one)
+	struct wlr_box region;
+	if (surface_blur_region(surface, &region)) {
+		wlr_scene_blur_set_size(layer_surface->blur, region.width,
+			region.height);
+		wlr_scene_node_set_position(&layer_surface->blur->node, region.x,
+			region.y);
+		return;
+	}
 	wlr_scene_blur_set_size(layer_surface->blur, width, height);
+	wlr_scene_node_set_position(&layer_surface->blur->node, 0, 0);
 }
 
 /* Called whenever the effects change: a layer surface takes the same corner
@@ -1176,6 +1272,19 @@ static void layer_surface_apply_effects(struct layer_surface *layer_surface) {
 			>= ZWLR_LAYER_SHELL_V1_LAYER_TOP;
 
 	if (!wanted) {
+		if (layer_surface->blur != NULL) {
+			wlr_scene_node_destroy(&layer_surface->blur->node);
+			layer_surface->blur = NULL;
+		}
+		return;
+	}
+
+	// An empty region on a surface with the effect object is "no effect": the
+	// node is what draws it, so there is nothing to keep
+	struct wlr_box region;
+	struct wlr_surface *surface = layer_surface->layer_surface->surface;
+	if (wlr_ext_background_effect_v1_get_surface_state(surface) != NULL &&
+			!surface_blur_region(surface, &region)) {
 		if (layer_surface->blur != NULL) {
 			wlr_scene_node_destroy(&layer_surface->blur->node);
 			layer_surface->blur = NULL;
@@ -2533,6 +2642,15 @@ int main(int argc, char **argv) {
 	wm.new_layer_surface.notify = handle_new_layer_surface;
 	wl_signal_add(&layer_shell->events.new_surface, &wm.new_layer_surface);
 	wm.new_layer_surface_added = true;
+
+	// ext-background-effect-v1: the capability says this compositor blurs a
+	// backdrop. The effect is applied here by hand from the committed region
+	// (surface_blur_region()); F3 is wlroots doing it for the common case.
+	if (wlr_ext_background_effect_manager_v1_create(wm.display, 1,
+			EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR) == NULL) {
+		wlr_log(WLR_ERROR, "fx-test: cannot create the background-effect manager");
+		goto error_allocator;
+	}
 
 	wm.new_output.notify = handle_new_output;
 	wl_signal_add(&wm.backend->events.new_output, &wm.new_output);
