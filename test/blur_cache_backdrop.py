@@ -40,6 +40,17 @@ chain blurs the frame buffer, and the border is painted into it after the blur
 node, so the chain reads the previous frame's ring there - a legible border
 ghost, not a bug this repair is about, and it is why the reference for check 2
 has no border.
+
+This scenario has no dwl counterpart, and the two reasons were measured. dwl's
+border is `borderpx = 1`: a ring one pixel wide, too thin to assert on. The other
+opaque thing dwl can put above the cache is a layer-shell panel, and it does not
+reproduce this: a 1280x140 white panel anchored to the top, with or without
+`--opaque-region`, a translucent window 20 px under it, and the cache filled
+while the panel is mapped, gives the same pixels with and without the repair
+(seven rows through the window at x = 600, byte for byte: (34,58,105) 5 px below
+its top edge, (46,78,79) at 10, (54,94,64) at 15, (71,128,71) from 80 px down).
+So dwl's harness cannot see the ring, and this file is the only test for it; the
+border width it varies is fx-test's `border` command.
 """
 
 import os
