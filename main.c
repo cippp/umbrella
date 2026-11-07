@@ -149,6 +149,9 @@ struct client {
 	// the slot stays on the window's node. The slot is removed at the end, so
 	// the window's last frame is the one it has without an animation
 	bool animation_running;
+	// A close fades out and then takes the window out of the scene; an open
+	// ends with the window as it is
+	bool animation_closing;
 	int64_t animation_start_ms;
 	int animation_duration_ms;
 	// A popup is a surface of its own above the window, so the compositor
@@ -200,6 +203,7 @@ struct wm {
 	// an animation: it needs the GLES2 renderer, and a renderer without it
 	// refuses instead of drawing nothing
 	struct wlr_fx_effect_shader *animation_shader;
+	struct wlr_fx_effect_shader *animation_close_shader;
 	// The clock the animations run on: the monotonic one, unless a scenario
 	// pins it with `animation_clock` so its frames land on a known progress
 	bool animation_clock_pinned;
@@ -297,6 +301,7 @@ static void wm_fini(struct wm *wm) {
 	// Before the renderer: the last reference deletes the GL program, and that
 	// needs the context the renderer owns
 	wlr_fx_effect_shader_unref(wm->animation_shader);
+	wlr_fx_effect_shader_unref(wm->animation_close_shader);
 	if (wm->renderer != NULL) {
 		wlr_renderer_destroy(wm->renderer);
 	}
@@ -327,6 +332,14 @@ static const char *animation_source =
 	"vec4 window(vec2 uv) {\n"
 	"  vec4 src = umbriel_sample(uv);\n"
 	"  return vec4(src.rgb * umbriel_clamped_progress, src.a);\n"
+	"}\n";
+
+/* The close animation is the same fade the other way round: at progress 0 the
+ * frame is the window as it stands, and the last frame of it is black. */
+static const char *animation_close_source =
+	"vec4 window(vec2 uv) {\n"
+	"  vec4 src = umbriel_sample(uv);\n"
+	"  return vec4(src.rgb * (1.0 - umbriel_clamped_progress), src.a);\n"
 	"}\n";
 
 static int64_t animation_now(struct wm *wm) {
@@ -365,15 +378,25 @@ static bool animation_update(struct wm *wm) {
 		if (progress >= 1.0f) {
 			client->animation_running = false;
 			wlr_scene_node_set_animation(&client->group->node,
-				FX_SLOT_WINDOWS_IN, NULL, NULL);
+				client->animation_closing ? FX_SLOT_WINDOWS_OUT :
+					FX_SLOT_WINDOWS_IN, NULL, NULL);
+			if (client->animation_closing) {
+				// The window has faded out: it leaves the scene now, which is
+				// the unmap the animation was for (the client itself stays,
+				// so a scenario can still name it)
+				wlr_scene_node_set_enabled(&client->group->node, false);
+				client->mapped = false;
+			}
 			continue;
 		}
 
 		struct fx_animation_parameters parameters = {0};
 		parameters.progress = progress;
 		parameters.linear_progress = progress;
-		wlr_scene_node_set_animation(&client->group->node, FX_SLOT_WINDOWS_IN,
-			wm->animation_shader, &parameters);
+		wlr_scene_node_set_animation(&client->group->node,
+			client->animation_closing ? FX_SLOT_WINDOWS_OUT : FX_SLOT_WINDOWS_IN,
+			client->animation_closing ? wm->animation_close_shader :
+				wm->animation_shader, &parameters);
 		running = true;
 	}
 	return running;
@@ -2630,13 +2653,14 @@ static void cmd_set_effects(struct control *control, int argc, char **argv,
 }
 
 /*
- * animate [<id> open [duration_ms]]
+ * animate [<id> open|close [duration_ms]]
  *
- * Starts the open animation on a mapped window: a fade from black over the
- * duration (200 ms by default), driven by the animation clock. Nothing is
- * answered later — the animation ends on its own, and the reply is the ACK that
- * it started. The progress comes from the clock, so a scenario that pins it
- * lands on the frame it asks for.
+ * Starts an animation on a mapped window — `open` fades it in from black, `close`
+ * fades it out and then takes it out of the scene — over the duration (200 ms by
+ * default), driven by the animation clock. Nothing is answered later: the
+ * animation ends on its own, and the reply is the ACK that it started. The
+ * progress comes from the clock, so a scenario that pins it lands on the frame it
+ * asks for.
  *
  * With no arguments it reports what is animating right now. That is the only
  * visible difference between "the animation ended" and "the program returns the
@@ -2650,8 +2674,9 @@ static void cmd_animate(struct control *control, int argc, char **argv, void *da
 		struct client *client;
 		wl_list_for_each(client, &wm->clients, link) {
 			if (client->animation_running) {
-				control_reply(control, "animation %d %d\n", client->id,
-					client->animation_duration_ms);
+				control_reply(control, "animation %d %d %s\n", client->id,
+					client->animation_duration_ms,
+					client->animation_closing ? "close" : "open");
 			}
 		}
 		control_reply_ok(control, argv[0]);
@@ -2667,11 +2692,12 @@ static void cmd_animate(struct control *control, int argc, char **argv, void *da
 		control_reply_err(control, argv[0], "no client %s", argv[1]);
 		return;
 	}
-	if (strcmp(argv[2], "open") != 0) {
+	const bool closing = strcmp(argv[2], "close") == 0;
+	if (!closing && strcmp(argv[2], "open") != 0) {
 		control_reply_err(control, argv[0], "unknown animation: %s", argv[2]);
 		return;
 	}
-	if (wm->animation_shader == NULL) {
+	if (wm->animation_shader == NULL || wm->animation_close_shader == NULL) {
 		// The pass is GLES2-only, and a scenario says so rather than comparing
 		// frames that were never going to differ
 		control_reply_err(control, argv[0],
@@ -2686,15 +2712,33 @@ static void cmd_animate(struct control *control, int argc, char **argv, void *da
 		return;
 	}
 
+	if (client->animation_running) {
+		control_reply_err(control, argv[0], "client %d is already animating",
+			client->id);
+		return;
+	}
+
 	client->animation_running = true;
+	client->animation_closing = closing;
 	client->animation_start_ms = animation_now(wm);
 	client->animation_duration_ms = duration_ms;
+
+	// One slot at a time, and the window is in the scene again: an open after a
+	// close is a window that faded out and comes back, not two fades at once.
+	wlr_scene_node_set_animation(&client->group->node, FX_SLOT_WINDOWS_IN, NULL,
+		NULL);
+	wlr_scene_node_set_animation(&client->group->node, FX_SLOT_WINDOWS_OUT, NULL,
+		NULL);
+	wlr_scene_node_set_enabled(&client->group->node, true);
+	client->mapped = true;
 
 	// The slot is set now, at progress 0, so the first frame after this is the
 	// start of the animation and not the window it will become.
 	struct fx_animation_parameters parameters = {0};
-	wlr_scene_node_set_animation(&client->group->node, FX_SLOT_WINDOWS_IN,
-		wm->animation_shader, &parameters);
+	wlr_scene_node_set_animation(&client->group->node,
+		closing ? FX_SLOT_WINDOWS_OUT : FX_SLOT_WINDOWS_IN,
+		closing ? wm->animation_close_shader : wm->animation_shader,
+		&parameters);
 
 	control_reply_ok(control, argv[0]);
 }
@@ -2796,8 +2840,10 @@ int main(int argc, char **argv) {
 	if (wlr_renderer_is_gles2(wm.renderer)) {
 		wm.animation_shader = wlr_fx_effect_shader_create(wm.renderer,
 			FX_EFFECT_WINDOW, animation_source, "fx-test: open");
-		if (wm.animation_shader == NULL) {
-			wlr_log(WLR_ERROR, "fx-test: the open animation's program did not "
+		wm.animation_close_shader = wlr_fx_effect_shader_create(wm.renderer,
+			FX_EFFECT_WINDOW, animation_close_source, "fx-test: close");
+		if (wm.animation_shader == NULL || wm.animation_close_shader == NULL) {
+			wlr_log(WLR_ERROR, "fx-test: the animations' programs did not "
 				"build");
 			goto error_renderer;
 		}
