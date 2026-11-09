@@ -173,6 +173,20 @@ struct client {
 	struct wl_list link; // wm.clients
 };
 
+/* The output membership of one card buffer, as the scene reports it. A client
+ * sees it as its wl_surface entering and leaving outputs, and a clip that takes
+ * the card off an output has to move the buffer off it too -- the membership is
+ * computed from the node's visible region, not from its box. */
+struct card_track {
+	struct wl_listener outputs_update;
+	struct wl_listener destroy;
+	struct wlr_scene_buffer *buffer;
+	// How many times the membership changed, and where it stands now
+	int updates;
+	int outputs;
+	char names[128];
+};
+
 struct wm {
 	struct wl_display *display;
 	struct wlr_backend *backend;
@@ -215,6 +229,8 @@ struct wm {
 	// commit) destroys the tree the clip was set on
 	struct wlr_box card_clip;
 	bool card_clip_set;
+	// The first buffer of the card, watched for output enter/leave (`card_outputs`)
+	struct card_track card_track;
 
 	// The open animation's program, compiled the first time a scenario asks for
 	// an animation. GLES2 compiles these; Vulkan has the built-in fades and no
@@ -1793,7 +1809,62 @@ static int scale_round(int value, int from, int to) {
 	return (int)-((-scaled + from / 2) / from);
 }
 
+static void card_track_outputs(struct wl_listener *listener, void *data) {
+	struct card_track *track = wl_container_of(listener, track, outputs_update);
+	struct wlr_scene_outputs_update_event *event = data;
+
+	track->updates += 1;
+	track->outputs = (int)event->size;
+	track->names[0] = '\0';
+	for (size_t i = 0; i < event->size; i++) {
+		size_t left = sizeof(track->names) - strlen(track->names) - 1;
+		if (i > 0 && left > 0) {
+			strncat(track->names, ",", left);
+			left -= 1;
+		}
+		strncat(track->names, event->active[i]->output->name, left);
+	}
+}
+
+static void card_track_destroy(struct wl_listener *listener, void *data) {
+	struct card_track *track = wl_container_of(listener, track, destroy);
+
+	wl_list_remove(&track->outputs_update.link);
+	wl_list_remove(&track->destroy.link);
+	track->buffer = NULL;
+}
+
+static void card_track_buffer(struct card_track *track,
+		struct wlr_scene_buffer *buffer) {
+	if (track->buffer == buffer) {
+		return;
+	}
+	if (track->buffer != NULL) {
+		wl_list_remove(&track->outputs_update.link);
+		wl_list_remove(&track->destroy.link);
+	}
+
+	*track = (struct card_track){
+		.buffer = buffer,
+		.outputs_update = { .notify = card_track_outputs },
+		.destroy = { .notify = card_track_destroy },
+	};
+	wl_signal_add(&buffer->events.outputs_update, &track->outputs_update);
+	wl_signal_add(&buffer->node.events.destroy, &track->destroy);
+
+	// The scene reports the membership when it changes, and the first report
+	// happened when the node was created, before anything could listen. One
+	// off/on cycle makes it report where the buffer stands now; the counters
+	// start from there, so they count the changes the scenario makes.
+	if (buffer->node.enabled) {
+		wlr_scene_node_set_enabled(&buffer->node, false);
+		wlr_scene_node_set_enabled(&buffer->node, true);
+	}
+	track->updates = 0;
+}
+
 struct card_build {
+	struct wm *wm;
 	struct wlr_scene_tree *tree;
 	// The window's own extent, which the card's rect scales
 	int window_width, window_height;
@@ -1847,6 +1918,13 @@ static void add_card_part(struct wlr_scene_buffer *source, int sx, int sy,
 		scale_round(sx, build->window_width, build->width),
 		scale_round(sy, build->window_height, build->height));
 
+	if (build->wm->card_track.buffer == NULL) {
+		// The first part of a card stands for the card in `card_outputs`: every
+		// part of a window is drawn over the same box, so they enter and leave
+		// an output together
+		card_track_buffer(&build->wm->card_track, part);
+	}
+
 	build->empty = false;
 }
 
@@ -1886,6 +1964,7 @@ static bool card_build(struct wm *wm, struct client *client) {
 	}
 
 	struct card_build build = {
+		.wm = wm,
 		.window_width = window_width,
 		.window_height = window_height,
 		.width = wm->card_width,
@@ -1989,6 +2068,29 @@ static void cmd_card_clear(struct control *control, int argc, char **argv,
 		return;
 	}
 	card_clear(wm);
+	control_reply_ok(control, argv[0]);
+}
+
+/* `card_outputs`: where the card's first buffer stands, as the scene reports it
+ * -- how many outputs it is on, how many times that changed, and the names now.
+ * This is what a client sees as enter/leave, so it is how a clip taking the card
+ * off an output is checked. */
+static void cmd_card_outputs(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+	struct card_track *track = &wm->card_track;
+
+	if (argc != 1) {
+		control_reply_err(control, argv[0], "usage: card_outputs");
+		return;
+	}
+	if (track->buffer == NULL) {
+		control_reply_err(control, argv[0], "no card buffer to report");
+		return;
+	}
+
+	control_reply(control, "card outputs=%d updates=%d names=%s\n",
+		track->outputs, track->updates, track->names);
 	control_reply_ok(control, argv[0]);
 }
 
@@ -3273,6 +3375,7 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "card", cmd_card, &wm);
 	control_add_command(wm.control, "card_clear", cmd_card_clear, &wm);
 	control_add_command(wm.control, "card_clip", cmd_card_clip, &wm);
+	control_add_command(wm.control, "card_outputs", cmd_card_outputs, &wm);
 	control_add_command(wm.control, "signal_client", cmd_signal_client, &wm);
 	control_add_command(wm.control, "focus", cmd_focus, &wm);
 	control_add_command(wm.control, "wait_mapped", cmd_wait_mapped, &wm);
