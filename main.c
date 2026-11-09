@@ -201,6 +201,12 @@ struct wm {
 	// The client id that has the focus, 0 for none
 	int focused;
 
+	// "card": a window's content in a node of its own, placed and sized by the
+	// compositor — what an overview is made of. The window stays in the scene,
+	// effects and all, but is disabled while the card stands for it
+	struct wlr_scene_buffer *card;
+	int card_client;
+
 	// The open animation's program, compiled the first time a scenario asks for
 	// an animation. GLES2 compiles these; Vulkan has the built-in fades and no
 	// runtime compiler, so there the slots name a built-in instead and the
@@ -1190,6 +1196,10 @@ static void handle_client_initial_commit(struct wl_listener *listener, void *dat
 	wlr_xdg_surface_schedule_configure(client->toplevel->base);
 }
 
+// Below, with the command that puts a card up: a window that dies takes its
+// card with it
+static void card_clear(struct wm *wm);
+
 static void handle_client_destroy(struct wl_listener *listener, void *data) {
 	struct client *client = wl_container_of(listener, client, destroy);
 	if (client->initial_commit_added) {
@@ -1210,6 +1220,10 @@ static void handle_client_destroy(struct wl_listener *listener, void *data) {
 	if (client->wm->focused == client->id) {
 		// Nothing has the focus until something else asks for it
 		wm_set_focus(client->wm, 0);
+	}
+	if (client->wm->card_client == client->id) {
+		// A card of a window that is gone has nothing left to stand for
+		card_clear(client->wm);
 	}
 	free(client);
 }
@@ -1745,6 +1759,106 @@ static void cmd_move(struct control *control, int argc, char **argv, void *data)
 
 	wlr_scene_node_set_position(&client->group->node, atoi(argv[2]),
 		atoi(argv[3]));
+	control_reply_ok(control, argv[0]);
+}
+
+/* The window's own buffer, the one the scene draws it from: a card is that
+ * buffer in a node of its own, not a re-render and not a second read of the
+ * surface's state, so what a scenario compares is the scene's own pixels. */
+struct first_buffer {
+	struct wlr_buffer *buffer;
+};
+
+static void take_first_buffer(struct wlr_scene_buffer *buffer, int sx, int sy,
+		void *data) {
+	struct first_buffer *found = data;
+	if (found->buffer == NULL) {
+		found->buffer = buffer->buffer;
+	}
+}
+
+static struct wlr_buffer *client_buffer(struct client *client) {
+	struct first_buffer found = {0};
+	wlr_scene_node_for_each_buffer(&client->scene_tree->node, take_first_buffer,
+		&found);
+	return found.buffer;
+}
+
+/* A card is up or it is not; both commands go through here, so the window is
+ * never left disabled with nothing standing for it. The card owns its lock on
+ * the buffer, which is why a client that commits while its card is up does not
+ * pull the pixels out from under it. */
+static void card_clear(struct wm *wm) {
+	if (wm->card == NULL) {
+		return;
+	}
+	wlr_scene_node_destroy(&wm->card->node);
+	wm->card = NULL;
+	struct client *client = find_client(wm, wm->card_client);
+	if (client != NULL) {
+		wlr_scene_node_set_enabled(&client->group->node, true);
+	}
+	wm->card_client = 0;
+}
+
+/* `card <id> <x> <y> <w> <h>`: the window's content as a scene buffer at that
+ * rect, with the window itself hidden — the overview's primitive. At
+ * `w`x`h` equal to the window's own size the card is the window picture for
+ * picture: this is what makes a zoom of cards a zoom of live content. */
+static void cmd_card(struct control *control, int argc, char **argv, void *data) {
+	struct wm *wm = data;
+
+	if (argc != 6) {
+		control_reply_err(control, argv[0],
+			"usage: card <id> <x> <y> <w> <h>");
+		return;
+	}
+	struct client *client = find_client(wm, atoi(argv[1]));
+	if (client == NULL) {
+		control_reply_err(control, argv[0], "no client %s", argv[1]);
+		return;
+	}
+	struct wlr_buffer *source = client_buffer(client);
+	if (source == NULL) {
+		control_reply_err(control, argv[0],
+			"client %s has no buffer to make a card of", argv[1]);
+		return;
+	}
+	int width = atoi(argv[4]);
+	int height = atoi(argv[5]);
+	if (width <= 0 || height <= 0) {
+		control_reply_err(control, argv[0],
+			"usage: card <id> <x> <y> <w> <h>");
+		return;
+	}
+
+	card_clear(wm);
+	struct wlr_scene_buffer *card = wlr_scene_buffer_create(&wm->scene->tree,
+		source);
+	if (card == NULL) {
+		control_reply_err(control, argv[0], "out of memory");
+		return;
+	}
+	wlr_scene_buffer_set_dest_size(card, width, height);
+	wlr_scene_node_set_position(&card->node, atoi(argv[2]), atoi(argv[3]));
+
+	// The window is the card now; hiding the group hides its effects with it
+	wlr_scene_node_set_enabled(&client->group->node, false);
+	wm->card = card;
+	wm->card_client = client->id;
+	control_reply_ok(control, argv[0]);
+}
+
+/* `card_clear`: the card goes and the window comes back as it was */
+static void cmd_card_clear(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 1) {
+		control_reply_err(control, argv[0], "usage: card_clear");
+		return;
+	}
+	card_clear(wm);
 	control_reply_ok(control, argv[0]);
 }
 
@@ -2974,6 +3088,8 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "spawn_client", cmd_spawn_client, &wm);
 	control_add_command(wm.control, "settle", cmd_settle, &wm);
 	control_add_command(wm.control, "move", cmd_move, &wm);
+	control_add_command(wm.control, "card", cmd_card, &wm);
+	control_add_command(wm.control, "card_clear", cmd_card_clear, &wm);
 	control_add_command(wm.control, "signal_client", cmd_signal_client, &wm);
 	control_add_command(wm.control, "focus", cmd_focus, &wm);
 	control_add_command(wm.control, "wait_mapped", cmd_wait_mapped, &wm);
