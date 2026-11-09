@@ -210,6 +210,11 @@ struct wm {
 	// The rect the card was asked for, so a window that draws again can be
 	// rebuilt there without the compositor remembering it in its command
 	int card_x, card_y, card_width, card_height;
+	// The part of the card it shows, in the card's own coordinates: a snapshot
+	// cut to an output. Kept here because rebuilding the card (on a window
+	// commit) destroys the tree the clip was set on
+	struct wlr_box card_clip;
+	bool card_clip_set;
 
 	// The open animation's program, compiled the first time a scenario asks for
 	// an animation. GLES2 compiles these; Vulkan has the built-in fades and no
@@ -1892,6 +1897,13 @@ static bool card_build(struct wm *wm, struct client *client) {
 		return false;
 	}
 	wlr_scene_node_set_position(&build.tree->node, wm->card_x, wm->card_y);
+	if (wm->card_clip_set) {
+		pixman_region32_t clip;
+		pixman_region32_init_rect(&clip, wm->card_clip.x, wm->card_clip.y,
+			wm->card_clip.width, wm->card_clip.height);
+		wlr_scene_node_set_clip_region(&build.tree->node, &clip);
+		pixman_region32_fini(&clip);
+	}
 
 	bool enabled = client->group->node.enabled;
 	if (!enabled) {
@@ -1977,6 +1989,50 @@ static void cmd_card_clear(struct control *control, int argc, char **argv,
 		return;
 	}
 	card_clear(wm);
+	control_reply_ok(control, argv[0]);
+}
+
+/* `card_clip <x> <y> <w> <h>` / `card_clip off`: the card, cut to that rect in
+ * its own coordinates. The card's root is a tree, so the clip goes on the tree's
+ * node and the whole card follows it — the snapshot cut to an output, without a
+ * node per part. The compositor keeps it, because a window commit rebuilds the
+ * card and the clip has to be back on the new tree. */
+static void cmd_card_clip(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (wm->card == NULL) {
+		control_reply_err(control, argv[0], "no card");
+		return;
+	}
+
+	if (argc == 2 && strcmp(argv[1], "off") == 0) {
+		wm->card_clip_set = false;
+		wlr_scene_node_set_clip_region(&wm->card->node, NULL);
+		control_reply_ok(control, argv[0]);
+		return;
+	}
+
+	if (argc != 5 || atoi(argv[3]) <= 0 || atoi(argv[4]) <= 0) {
+		control_reply_err(control, argv[0],
+			"usage: card_clip <x> <y> <w> <h>|off");
+		return;
+	}
+
+	struct wlr_box clip = {
+		.x = atoi(argv[1]),
+		.y = atoi(argv[2]),
+		.width = atoi(argv[3]),
+		.height = atoi(argv[4]),
+	};
+	wm->card_clip = clip;
+	wm->card_clip_set = true;
+
+	pixman_region32_t region;
+	pixman_region32_init_rect(&region, clip.x, clip.y, clip.width,
+		clip.height);
+	wlr_scene_node_set_clip_region(&wm->card->node, &region);
+	pixman_region32_fini(&region);
 	control_reply_ok(control, argv[0]);
 }
 
@@ -3216,6 +3272,7 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "move", cmd_move, &wm);
 	control_add_command(wm.control, "card", cmd_card, &wm);
 	control_add_command(wm.control, "card_clear", cmd_card_clear, &wm);
+	control_add_command(wm.control, "card_clip", cmd_card_clip, &wm);
 	control_add_command(wm.control, "signal_client", cmd_signal_client, &wm);
 	control_add_command(wm.control, "focus", cmd_focus, &wm);
 	control_add_command(wm.control, "wait_mapped", cmd_wait_mapped, &wm);
