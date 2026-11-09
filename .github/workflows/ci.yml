@@ -118,3 +118,123 @@ jobs:
             build/meson-logs/testlog.txt
           if-no-files-found: ignore
           retention-days: 7
+
+  # The same suite under two explicit Mesa versions, because a Mesa update moves
+  # the pixels without a line of this repository changing. Neither job pins a
+  # commit or a version: a pin is what hides exactly what has to be seen, an
+  # update breaking an effect, so the job that was written now would keep testing
+  # a Mesa nobody runs. What is pinned is the *track* - which PPA - and both print
+  # the versions they resolved, so a red run says which Mesa it was.
+  #
+  # At the time of writing on noble: `kisak-mesa` publishes 26.2.6 (the latest
+  # point release, the same as the desktop) and `turtle` 26.1.8 (the slow track:
+  # Mesa is given the time for a regression to be found before it lands here).
+  # `turtle` is the newer-facing half and stays continue-on-error until it has run
+  # green for a while, so it cannot be the reason a change looks bad on its own.
+  mesa:
+    name: suite, Mesa (${{ matrix.track }})
+    runs-on: ubuntu-24.04
+    continue-on-error: ${{ !matrix.blocking }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - track: latest release
+            ppa: ppa:kisak/kisak-mesa
+            blocking: true
+          - track: older release
+            ppa: ppa:kisak/turtle
+            blocking: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for the key that can read the wlroots fork
+        env:
+          KEY: ${{ secrets.WLROOTS_DEPLOY_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::WLROOTS_DEPLOY_KEY is not set. The wlroots fork is" \
+              "private and the default GITHUB_TOKEN only reads this repository." \
+              "Add a read-only deploy key of dwl2-wlroots as a repository" \
+              "secret, or make the fork public."
+            exit 1
+          fi
+
+      - name: Check out the wlroots fork
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/dwl2-wlroots
+          ref: cippp
+          path: .wlroots-fork
+          ssh-key: ${{ secrets.WLROOTS_DEPLOY_KEY }}
+
+      # The PPA replaces the Mesa the runner ships: adding it before the package
+      # list below is what makes `libgl1-mesa-dri` and `mesa-vulkan-drivers`
+      # come from it. add-apt-repository is part of the runner image.
+      - name: Add the Mesa PPA (${{ matrix.ppa }})
+        run: |
+          sudo add-apt-repository -y ${{ matrix.ppa }}
+          sudo apt-get update
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config python3 \
+            libwayland-dev wayland-protocols libpixman-1-dev libdrm-dev \
+            libxkbcommon-dev libinput-dev libudev-dev libseat-dev \
+            libdisplay-info-dev libliftoff-dev libegl-dev libgles-dev \
+            libgbm-dev libvulkan-dev glslang-tools hwdata \
+            libgl1-mesa-dri mesa-vulkan-drivers \
+            libffi-dev libexpat1-dev libxml2-dev libpcre2-dev
+
+      # What the job actually ran on: the summary line names the track, and the
+      # versions are here for the log of the run that went red.
+      - name: Mesa versions
+        run: |
+          dpkg-query -W -f='${Package} ${Version}\n' \
+            libgl1-mesa-dri libegl-mesa0 libgbm1 mesa-vulkan-drivers | sort
+
+      - name: Newer Meson
+        run: |
+          sudo python3 -m pip install --break-system-packages --upgrade \
+            "meson>=1.4.0"
+          meson --version
+
+      - name: Build wlroots
+        run: |
+          meson setup wlroots-build .wlroots-fork \
+            --wrap-mode=forcefallback -Dlibdrm:intel=disabled \
+            -Dxwayland=disabled -Dexamples=false -Dtests=false
+          meson compile -C wlroots-build
+
+      - name: Build fx-test
+        run: |
+          export PKG_CONFIG_PATH="$PWD/wlroots-build/meson-uninstalled"
+          meson setup build
+          meson compile -C build
+
+      - name: Software dmabuf device
+        run: |
+          sudo modprobe udmabuf
+          ls -l /dev/udmabuf
+
+      # The same renderer and the same environment as `headless`: the Mesa
+      # version is the only thing this job changes. `LIBGL_ALWAYS_SOFTWARE` keeps
+      # the EGL device on llvmpipe, which is the half of a Mesa install these
+      # jobs are about, and the runner has no DRM node for anything else.
+      - name: Suite (headless, llvmpipe)
+        env:
+          WLR_RENDERER_FORCE_SOFTWARE: "1"
+          WLR_RENDERER: gles2
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: meson test -C build -k 0 --print-errorlogs
+
+      - name: Failure log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: meson-logs-${{ github.run_id }}-${{ strategy.job-index }}
+          path: |
+            build/meson-logs/testlog.txt
+          if-no-files-found: ignore
+          retention-days: 7
