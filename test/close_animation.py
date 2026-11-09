@@ -17,8 +17,8 @@ Four captures, and each one can fail on its own:
 - the end, where the window's box is the desktop again and nothing is left
   listed as animating.
 
-On a renderer without the animation pass (Vulkan) `animate` refuses, and the
-scenario skips.
+Both renderers draw it — the program on GLES2, the built-in fade on Vulkan — and
+a renderer with neither (pixman) makes `animate` refuse, so the scenario skips.
 """
 
 import os
@@ -61,7 +61,7 @@ def main():
         try:
             compositor.ok("animate 1 close %d" % DURATION)
         except fx.ScenarioError as error:
-            if "need the GLES2 renderer" in str(error):
+            if "no animation pass" in str(error):
                 print("close_animation: skipped, the renderer has no animation "
                       "pass")
                 return 77

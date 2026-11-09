@@ -32,8 +32,10 @@
 #include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/allocator.h>
 #include <wlr/render/fx_effect.h>
-// wlr_renderer_is_gles2(): the animation pass exists on GLES2 only
+// The animation pass: GLES2 compiles the programs it is given, Vulkan draws the
+// built-in fades (wlr_renderer_is_gles2(), wlr_renderer_is_vk())
 #include <wlr/render/gles2.h>
+#include <wlr/render/vulkan.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_compositor.h>
@@ -200,10 +202,12 @@ struct wm {
 	int focused;
 
 	// The open animation's program, compiled the first time a scenario asks for
-	// an animation: it needs the GLES2 renderer, and a renderer without it
-	// refuses instead of drawing nothing
+	// an animation. GLES2 compiles these; Vulkan has the built-in fades and no
+	// runtime compiler, so there the slots name a built-in instead and the
+	// programs stay NULL. A renderer with neither refuses the command.
 	struct wlr_fx_effect_shader *animation_shader;
 	struct wlr_fx_effect_shader *animation_close_shader;
+	bool animation_supported;
 	// The clock the animations run on: the monotonic one, unless a scenario
 	// pins it with `animation_clock` so its frames land on a known progress
 	bool animation_clock_pinned;
@@ -354,8 +358,27 @@ static int64_t animation_now(struct wm *wm) {
 /* Moves every running animation to the current clock, and returns whether any is
  * still running. The slot is the whole state: the scene draws it, and the
  * compositor only keeps the progress. */
+/* The slot for a running animation: the compositor's own program where the
+ * renderer compiles one, the built-in fade where the renderer draws the
+ * built-ins itself (Vulkan). The parameters are the same either way. */
+static void animation_set_slot(struct wm *wm, struct wlr_scene_node *node,
+		bool closing, const struct fx_animation_parameters *parameters) {
+	if (wm->animation_shader != NULL) {
+		wlr_scene_node_set_animation(node,
+			closing ? FX_SLOT_WINDOWS_OUT : FX_SLOT_WINDOWS_IN,
+			closing ? wm->animation_close_shader : wm->animation_shader,
+			parameters);
+		return;
+	}
+
+	wlr_scene_node_set_animation_builtin(node,
+		closing ? FX_SLOT_WINDOWS_OUT : FX_SLOT_WINDOWS_IN,
+		closing ? FX_ANIMATION_BUILTIN_FADE_OUT : FX_ANIMATION_BUILTIN_FADE_IN,
+		parameters);
+}
+
 static bool animation_update(struct wm *wm) {
-	if (wm->animation_shader == NULL) {
+	if (!wm->animation_supported) {
 		return false;
 	}
 
@@ -393,10 +416,8 @@ static bool animation_update(struct wm *wm) {
 		struct fx_animation_parameters parameters = {0};
 		parameters.progress = progress;
 		parameters.linear_progress = progress;
-		wlr_scene_node_set_animation(&client->group->node,
-			client->animation_closing ? FX_SLOT_WINDOWS_OUT : FX_SLOT_WINDOWS_IN,
-			client->animation_closing ? wm->animation_close_shader :
-				wm->animation_shader, &parameters);
+		animation_set_slot(wm, &client->group->node, client->animation_closing,
+			&parameters);
 		running = true;
 	}
 	return running;
@@ -2697,11 +2718,11 @@ static void cmd_animate(struct control *control, int argc, char **argv, void *da
 		control_reply_err(control, argv[0], "unknown animation: %s", argv[2]);
 		return;
 	}
-	if (wm->animation_shader == NULL || wm->animation_close_shader == NULL) {
-		// The pass is GLES2-only, and a scenario says so rather than comparing
+	if (!wm->animation_supported) {
+		// No pass and no built-ins: a scenario says so rather than comparing
 		// frames that were never going to differ
 		control_reply_err(control, argv[0],
-			"the effects need the GLES2 renderer");
+			"the renderer has no animation pass");
 		return;
 	}
 
@@ -2735,10 +2756,7 @@ static void cmd_animate(struct control *control, int argc, char **argv, void *da
 	// The slot is set now, at progress 0, so the first frame after this is the
 	// start of the animation and not the window it will become.
 	struct fx_animation_parameters parameters = {0};
-	wlr_scene_node_set_animation(&client->group->node,
-		closing ? FX_SLOT_WINDOWS_OUT : FX_SLOT_WINDOWS_IN,
-		closing ? wm->animation_close_shader : wm->animation_shader,
-		&parameters);
+	animation_set_slot(wm, &client->group->node, closing, &parameters);
 
 	control_reply_ok(control, argv[0]);
 }
@@ -2848,6 +2866,9 @@ int main(int argc, char **argv) {
 			goto error_renderer;
 		}
 	}
+	// Vulkan draws the built-in fades from the pass, with no program at all
+	wm.animation_supported = wm.animation_shader != NULL ||
+		wlr_renderer_is_vk(wm.renderer);
 
 	wm.allocator = wlr_allocator_autocreate(wm.backend, wm.renderer);
 	if (wm.allocator == NULL) {

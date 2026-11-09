@@ -22,8 +22,10 @@ Three things are asserted, and each one can fail on its own:
   progress 1 would pass this one, which is why the last step asks the compositor
   what is still animating and expects nothing.
 
-On a renderer without the animation pass (Vulkan) `animate` refuses, and the
-scenario skips: there is nothing there to compare against.
+Both renderers draw it: GLES2 through the program this scenario's compositor
+compiles, Vulkan through the built-in fade, which is the same arithmetic on a
+sampled copy of the window. A renderer with neither (pixman) makes `animate`
+refuse, and the scenario skips: there is nothing there to compare against.
 """
 
 import os
@@ -63,7 +65,7 @@ def main():
         try:
             compositor.ok("animate 1 open %d" % DURATION)
         except fx.ScenarioError as error:
-            if "need the GLES2 renderer" in str(error):
+            if "no animation pass" in str(error):
                 print("open_animation: skipped, the renderer has no animation "
                       "pass")
                 return 77
