@@ -207,6 +207,9 @@ struct wm {
 	// effects and all, but is disabled while the card stands for it
 	struct wlr_scene_tree *card;
 	int card_client;
+	// The rect the card was asked for, so a window that draws again can be
+	// rebuilt there without the compositor remembering it in its command
+	int card_x, card_y, card_width, card_height;
 
 	// The open animation's program, compiled the first time a scenario asks for
 	// an animation. GLES2 compiles these; Vulkan has the built-in fades and no
@@ -1145,6 +1148,11 @@ static void handle_popup_new_child(struct wl_listener *listener, void *data) {
 	watch_popup(watch->wm, watch->tree, data);
 }
 
+// Below, with the commands that put a card up: a window that draws again has its
+// card rebuilt, and one that dies takes its card with it
+static void card_clear(struct wm *wm);
+static bool card_build(struct wm *wm, struct client *client);
+
 /* Every commit of the client's surface, counted, so that `wait_committed` can
  * answer at the next one. The scene's own listener was registered first, so the
  * damage of the commit has already been applied when this runs. */
@@ -1168,6 +1176,13 @@ static void handle_client_commit(struct wl_listener *listener, void *data) {
 			client_apply_effects(client);
 		}
 	}
+	// A carded window that draws again has a new picture, so the card follows
+	// it: an overview shows what the window draws, not the frame it had when
+	// the card was made. Only the window's own commits — a card does not commit
+	if (wm->card_client == client->id && client->mapped) {
+		card_build(wm, client);
+	}
+
 	if (wm->commit_wait == client->id &&
 			client->commit_count > wm->commit_wait_count) {
 		wm->commit_wait = 0;
@@ -1196,10 +1211,6 @@ static void handle_client_initial_commit(struct wl_listener *listener, void *dat
 	wlr_xdg_toplevel_set_size(client->toplevel, 0, 0);
 	wlr_xdg_surface_schedule_configure(client->toplevel->base);
 }
-
-// Below, with the command that puts a card up: a window that dies takes its
-// card with it
-static void card_clear(struct wm *wm);
 
 static void handle_client_destroy(struct wl_listener *listener, void *data) {
 	struct client *client = wl_container_of(listener, client, destroy);
@@ -1778,7 +1789,6 @@ static int scale_round(int value, int from, int to) {
 }
 
 struct card_build {
-	struct wm *wm;
 	struct wlr_scene_tree *tree;
 	// The window's own extent, which the card's rect scales
 	int window_width, window_height;
@@ -1849,9 +1859,62 @@ static void card_clear(struct wm *wm) {
 	wm->card_client = 0;
 }
 
+/* Builds the card's tree from the buffers the window draws right now, at the
+ * rect the compositor last asked for. Called again on every commit of a carded
+ * window, which is what keeps a card live. The walk the scene offers skips
+ * disabled nodes and a carded window *is* disabled, so it is switched on for the
+ * walk and off again before the frame is drawn: the only damage that costs is
+ * the window's own box, which the commit that brought us here damages anyway. */
+static bool card_build(struct wm *wm, struct client *client) {
+	if (wm->card != NULL) {
+		wlr_scene_node_destroy(&wm->card->node);
+		wm->card = NULL;
+	}
+
+	// The window's own extent is what the card's rect scales from: `--size` on
+	// the client, not the buffer, which a scaled surface makes larger
+	struct wlr_surface *surface = client->toplevel->base->surface;
+	int window_width = surface->current.width;
+	int window_height = surface->current.height;
+	if (window_width <= 0 || window_height <= 0) {
+		return false;
+	}
+
+	struct card_build build = {
+		.window_width = window_width,
+		.window_height = window_height,
+		.width = wm->card_width,
+		.height = wm->card_height,
+		.empty = true,
+	};
+	build.tree = wlr_scene_tree_create(&wm->scene->tree);
+	if (build.tree == NULL) {
+		return false;
+	}
+	wlr_scene_node_set_position(&build.tree->node, wm->card_x, wm->card_y);
+
+	bool enabled = client->group->node.enabled;
+	if (!enabled) {
+		wlr_scene_node_set_enabled(&client->group->node, true);
+	}
+	wlr_scene_node_for_each_buffer(&client->scene_tree->node, add_card_part,
+		&build);
+	if (!enabled) {
+		wlr_scene_node_set_enabled(&client->group->node, false);
+	}
+
+	if (build.empty) {
+		wlr_scene_node_destroy(&build.tree->node);
+		return false;
+	}
+	wm->card = build.tree;
+	return true;
+}
+
 /* `card <id> <x> <y> <w> <h>`: the window's content at that rect, with the
  * window itself hidden — the overview's primitive. At `w`x`h` equal to the
- * window's own size the card is the window picture for picture: this is what
+ * window's own size the card is the window picture for picture, and it stays
+ * live: every commit of the window rebuilds it at the same rect. This is what
  * makes a zoom of cards a zoom of live content. */
 static void cmd_card(struct control *control, int argc, char **argv, void *data) {
 	struct wm *wm = data;
@@ -1886,35 +1949,21 @@ static void cmd_card(struct control *control, int argc, char **argv, void *data)
 	}
 
 	card_clear(wm);
-	struct card_build build = {
-		.wm = wm,
-		.window_width = window_width,
-		.window_height = window_height,
-		.width = width,
-		.height = height,
-		.empty = true,
-	};
-	build.tree = wlr_scene_tree_create(&wm->scene->tree);
-	if (build.tree == NULL) {
-		control_reply_err(control, argv[0], "out of memory");
-		return;
-	}
-	wlr_scene_node_set_position(&build.tree->node,
-		atoi(argv[2]), atoi(argv[3]));
-	wlr_scene_node_for_each_buffer(&client->scene_tree->node, add_card_part,
-		&build);
-	if (build.empty) {
+	wm->card_client = client->id;
+	wm->card_x = atoi(argv[2]);
+	wm->card_y = atoi(argv[3]);
+	wm->card_width = width;
+	wm->card_height = height;
+
+	// The window is the card now; hiding the group hides its effects with it
+	wlr_scene_node_set_enabled(&client->group->node, false);
+	if (!card_build(wm, client)) {
 		// Nothing was drawn yet, so there is no card to make
-		wlr_scene_node_destroy(&build.tree->node);
+		card_clear(wm);
 		control_reply_err(control, argv[0],
 			"client %s has no buffer to make a card of", argv[1]);
 		return;
 	}
-
-	// The window is the card now; hiding the group hides its effects with it
-	wlr_scene_node_set_enabled(&client->group->node, false);
-	wm->card = build.tree;
-	wm->card_client = client->id;
 	control_reply_ok(control, argv[0]);
 }
 
