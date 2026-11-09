@@ -30,35 +30,68 @@ class Channel:
 
     Same protocol on both ends: the compositor listens and is connected to with a
     path, a client connects to the harness and is accepted with a socket.
+
+    The protocol is one line out and lines back until one starts with OK; what
+    comes before that OK is the payload of a command that answers in parts, and
+    `line()` is the same exchange read for a compositor that answers in one.
+    Both harnesses use this class (the dwl one through its vendored copy), so the
+    framing has one implementation.
     """
 
-    def __init__(self, path=None, sock=None):
+    def __init__(self, path=None, sock=None, timeout=20):
         if sock is None:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(20)
+            sock.settimeout(timeout)
             sock.connect(path)
         self.sock = sock
         self.buffer = b""
 
-    def command(self, line):
-        self.sock.sendall(line.encode() + b"\n")
-        lines = []
-        while True:
-            while b"\n" not in self.buffer:
-                chunk = self.sock.recv(65536)
-                if not chunk:
-                    raise ScenarioError("the channel closed during %r" % line)
-                self.buffer += chunk
-            reply, self.buffer = self.buffer.split(b"\n", 1)
-            reply = reply.decode()
-            if reply.startswith("ERR"):
-                raise ScenarioError("the channel refused %r: %s" % (line, reply))
-            if reply.startswith("OK "):
-                return lines
-            lines.append(reply)
+    def _reply(self, line, timeout=None):
+        # A command that waits for a slow event (spawn_client with Firefox: the
+        # real process starts long after the child of a shell line) asks for its
+        # own timeout, and the channel goes back to the one it had.
+        previous = self.sock.gettimeout()
+        if timeout is not None:
+            self.sock.settimeout(timeout)
+        try:
+            self.sock.sendall(line.encode() + b"\n")
+            lines = []
+            while True:
+                while b"\n" not in self.buffer:
+                    chunk = self.sock.recv(65536)
+                    if not chunk:
+                        raise ScenarioError(
+                            "the channel closed during %r" % line)
+                    self.buffer += chunk
+                reply, self.buffer = self.buffer.split(b"\n", 1)
+                reply = reply.decode()
+                if reply.startswith("ERR"):
+                    raise ScenarioError(
+                        "the channel refused %r: %s" % (line, reply))
+                if reply.startswith("OK"):
+                    return lines, reply
+                lines.append(reply)
+        finally:
+            if timeout is not None:
+                self.sock.settimeout(previous)
 
-    def ok(self, line):
-        return self.command(line)
+    def command(self, line, timeout=None):
+        """The payload lines a command answered with, before its OK."""
+        return self._reply(line, timeout)[0]
+
+    def line(self, line, timeout=None):
+        """The whole reply line, `OK <command> <values>`, for a compositor that
+        answers a command in one line and leaves the parsing to its caller."""
+        return self._reply(line, timeout)[1]
+
+    def ok(self, line, timeout=None):
+        return self.command(line, timeout)
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
 
 class Compositor:
