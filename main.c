@@ -39,6 +39,7 @@
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_ext_background_effect_v1.h>
 #include <wlr/types/wlr_fractional_scale_v1.h>
 #include <wlr/types/wlr_layer_shell_v1.h>
@@ -201,10 +202,10 @@ struct wm {
 	// The client id that has the focus, 0 for none
 	int focused;
 
-	// "card": a window's content in a node of its own, placed and sized by the
+	// "card": a window's content in a tree of its own, placed and sized by the
 	// compositor — what an overview is made of. The window stays in the scene,
 	// effects and all, but is disabled while the card stands for it
-	struct wlr_scene_buffer *card;
+	struct wlr_scene_tree *card;
 	int card_client;
 
 	// The open animation's program, compiled the first time a scenario asks for
@@ -1762,38 +1763,85 @@ static void cmd_move(struct control *control, int argc, char **argv, void *data)
 	control_reply_ok(control, argv[0]);
 }
 
-/* The window's own buffer, the one the scene draws it from: a card is that
- * buffer in a node of its own, not a re-render and not a second read of the
- * surface's state, so what a scenario compares is the scene's own pixels. */
-struct first_buffer {
-	struct wlr_buffer *buffer;
-};
-
-static void take_first_buffer(struct wlr_scene_buffer *buffer, int sx, int sy,
-		void *data) {
-	struct first_buffer *found = data;
-	if (found->buffer == NULL) {
-		found->buffer = buffer->buffer;
+/* Rounding towards the nearest pixel, symmetric for negative offsets: at scale
+ * 1 (from == to) it is the identity, which is what makes a card at the window's
+ * own rect exact rather than nearly exact. */
+static int scale_round(int value, int from, int to) {
+	if (from <= 0) {
+		return value;
 	}
+	int64_t scaled = (int64_t)value * to;
+	if (scaled >= 0) {
+		return (int)((scaled + from / 2) / from);
+	}
+	return (int)-((-scaled + from / 2) / from);
 }
 
-static struct wlr_buffer *client_buffer(struct client *client) {
-	struct first_buffer found = {0};
-	wlr_scene_node_for_each_buffer(&client->scene_tree->node, take_first_buffer,
-		&found);
-	return found.buffer;
+struct card_build {
+	struct wm *wm;
+	struct wlr_scene_tree *tree;
+	// The window's own extent, which the card's rect scales
+	int window_width, window_height;
+	int width, height;
+	bool empty;
+};
+
+/* One part per buffer the scene draws: the window's surface, its subsurfaces,
+ * and anything else a client put in the window's tree. The buffer is the one
+ * already in the scene, locked again by the new node, so the card holds the
+ * pixels it was built from even if the client commits a new buffer over them. */
+static void add_card_part(struct wlr_scene_buffer *source, int sx, int sy,
+		void *data) {
+	struct card_build *build = data;
+	if (source->buffer == NULL) {
+		return;
+	}
+
+	int width = source->dst_width > 0 ? source->dst_width : source->buffer->width;
+	int height = source->dst_height > 0 ? source->dst_height : source->buffer->height;
+	struct wlr_scene_buffer *part = wlr_scene_buffer_create(build->tree,
+		source->buffer);
+	if (part == NULL) {
+		return;
+	}
+
+	// Everything that decides what the node's pixels look like, so a card is the
+	// window's picture and not an approximation of it: a scaled surface with a
+	// viewport needs its source box, and a client can rotate a buffer
+	wlr_scene_buffer_set_source_box(part, &source->src_box);
+	wlr_scene_buffer_set_transform(part, source->transform);
+	wlr_scene_buffer_set_filter_mode(part, source->filter_mode);
+	wlr_scene_buffer_set_opacity(part, source->opacity);
+	struct fx_corner_radii corners = source->corners;
+	if (build->width != build->window_width) {
+		corners.top_left = (int)(corners.top_left
+			* (double)build->width / build->window_width + 0.5);
+		corners.top_right = (int)(corners.top_right
+			* (double)build->width / build->window_width + 0.5);
+		corners.bottom_left = (int)(corners.bottom_left
+			* (double)build->width / build->window_width + 0.5);
+		corners.bottom_right = (int)(corners.bottom_right
+			* (double)build->width / build->window_width + 0.5);
+	}
+	wlr_scene_buffer_set_corner_radii(part, corners);
+
+	wlr_scene_buffer_set_dest_size(part,
+		scale_round(width, build->window_width, build->width),
+		scale_round(height, build->window_height, build->height));
+	wlr_scene_node_set_position(&part->node,
+		scale_round(sx, build->window_width, build->width),
+		scale_round(sy, build->window_height, build->height));
+
+	build->empty = false;
 }
 
 /* A card is up or it is not; both commands go through here, so the window is
- * never left disabled with nothing standing for it. The card owns its lock on
- * the buffer, which is why a client that commits while its card is up does not
- * pull the pixels out from under it. */
+ * never left disabled with nothing standing for it. */
 static void card_clear(struct wm *wm) {
-	if (wm->card == NULL) {
-		return;
+	if (wm->card != NULL) {
+		wlr_scene_node_destroy(&wm->card->node);
+		wm->card = NULL;
 	}
-	wlr_scene_node_destroy(&wm->card->node);
-	wm->card = NULL;
 	struct client *client = find_client(wm, wm->card_client);
 	if (client != NULL) {
 		wlr_scene_node_set_enabled(&client->group->node, true);
@@ -1801,10 +1849,10 @@ static void card_clear(struct wm *wm) {
 	wm->card_client = 0;
 }
 
-/* `card <id> <x> <y> <w> <h>`: the window's content as a scene buffer at that
- * rect, with the window itself hidden — the overview's primitive. At
- * `w`x`h` equal to the window's own size the card is the window picture for
- * picture: this is what makes a zoom of cards a zoom of live content. */
+/* `card <id> <x> <y> <w> <h>`: the window's content at that rect, with the
+ * window itself hidden — the overview's primitive. At `w`x`h` equal to the
+ * window's own size the card is the window picture for picture: this is what
+ * makes a zoom of cards a zoom of live content. */
 static void cmd_card(struct control *control, int argc, char **argv, void *data) {
 	struct wm *wm = data;
 
@@ -1818,12 +1866,6 @@ static void cmd_card(struct control *control, int argc, char **argv, void *data)
 		control_reply_err(control, argv[0], "no client %s", argv[1]);
 		return;
 	}
-	struct wlr_buffer *source = client_buffer(client);
-	if (source == NULL) {
-		control_reply_err(control, argv[0],
-			"client %s has no buffer to make a card of", argv[1]);
-		return;
-	}
 	int width = atoi(argv[4]);
 	int height = atoi(argv[5]);
 	if (width <= 0 || height <= 0) {
@@ -1832,19 +1874,46 @@ static void cmd_card(struct control *control, int argc, char **argv, void *data)
 		return;
 	}
 
+	// The window's own extent is what the card's rect scales from: `--size` on
+	// the client, not the buffer, which a scaled surface makes larger
+	struct wlr_surface *surface = client->toplevel->base->surface;
+	int window_width = surface->current.width;
+	int window_height = surface->current.height;
+	if (window_width <= 0 || window_height <= 0) {
+		control_reply_err(control, argv[0],
+			"client %s has no size to make a card of", argv[1]);
+		return;
+	}
+
 	card_clear(wm);
-	struct wlr_scene_buffer *card = wlr_scene_buffer_create(&wm->scene->tree,
-		source);
-	if (card == NULL) {
+	struct card_build build = {
+		.wm = wm,
+		.window_width = window_width,
+		.window_height = window_height,
+		.width = width,
+		.height = height,
+		.empty = true,
+	};
+	build.tree = wlr_scene_tree_create(&wm->scene->tree);
+	if (build.tree == NULL) {
 		control_reply_err(control, argv[0], "out of memory");
 		return;
 	}
-	wlr_scene_buffer_set_dest_size(card, width, height);
-	wlr_scene_node_set_position(&card->node, atoi(argv[2]), atoi(argv[3]));
+	wlr_scene_node_set_position(&build.tree->node,
+		atoi(argv[2]), atoi(argv[3]));
+	wlr_scene_node_for_each_buffer(&client->scene_tree->node, add_card_part,
+		&build);
+	if (build.empty) {
+		// Nothing was drawn yet, so there is no card to make
+		wlr_scene_node_destroy(&build.tree->node);
+		control_reply_err(control, argv[0],
+			"client %s has no buffer to make a card of", argv[1]);
+		return;
+	}
 
 	// The window is the card now; hiding the group hides its effects with it
 	wlr_scene_node_set_enabled(&client->group->node, false);
-	wm->card = card;
+	wm->card = build.tree;
 	wm->card_client = client->id;
 	control_reply_ok(control, argv[0]);
 }
@@ -2996,6 +3065,14 @@ int main(int argc, char **argv) {
 		wm.renderer);
 	if (compositor == NULL) {
 		wlr_log(WLR_ERROR, "fx-test: cannot create wl_compositor");
+		goto error_allocator;
+	}
+
+	// A window can be more than one surface: without the global a client cannot
+	// make a subsurface, and the scene's subsurface trees never have anything to
+	// draw (`--subsurface` on the test client, and a card has to cover them)
+	if (wlr_subcompositor_create(wm.display) == NULL) {
+		wlr_log(WLR_ERROR, "fx-test: cannot create wl_subcompositor");
 		goto error_allocator;
 	}
 

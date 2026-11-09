@@ -10,6 +10,7 @@
  *                  [--popup-color RRGGBB[AA]] [--popup-size WxH]]
  *                 [--layer-shell [--anchor EDGE] [--margin N] [--layer L]]
  *                 [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]
+ *                 [--subsurface WxH@X,Y:RRGGBB[AA]]
  *                 [--scale N] [--fractional-scale]
  *
  * `--layer-shell` makes it a layer-shell surface instead of a toplevel: a
@@ -45,6 +46,12 @@
  * all, which is what `--blur-region-toggle 0,0,0,0` commits on SIGUSR1. A region
  * larger than the surface is clipped by the compositor, which is what the
  * cut-at-the-surface test watches.
+ *
+ * `--subsurface` gives the window a second surface, at an offset inside it: a
+ * subsurface, the way a toolkit draws a video or a toolbar. One window is then
+ * more than one scene buffer, which is what an overview's card has to cover —
+ * mirroring only the parent's buffer would leave a hole where the subsurface
+ * draws.
  *
  * `--scale N` draws the buffer at N pixels per surface-local unit, and
  * `--fractional-scale` makes the compositor's preferred scale decide it, as a
@@ -164,6 +171,19 @@ struct client {
 	// Below the parent instead of over it, so the wallpaper is behind it: the
 	// backdrop a menu's own blur has to sample (dwl's --popup-outside)
 	bool popup_outside;
+
+	// A subsurface inside the window: a second surface of the same window, in
+	// the parent's tree, which is what makes the window more than one buffer
+	struct wl_subcompositor *subcompositor;
+	struct wl_surface *sub_surface;
+	struct wl_subsurface *subsurface;
+	int sub_width;
+	int sub_height;
+	int sub_x;
+	int sub_y;
+	uint32_t sub_color;
+	bool sub_has_alpha;
+	bool has_subsurface;
 
 	// The harness' end of the conversation (`--control`), and the reply that is
 	// waiting for the compositor to catch up with what this client just sent
@@ -417,6 +437,9 @@ static void handle_global(void *data, struct wl_registry *registry, uint32_t nam
 			&wl_compositor_interface, version < 4 ? version : 4);
 	} else if (strcmp(interface, wl_shm_interface.name) == 0) {
 		client->shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
+	} else if (strcmp(interface, wl_subcompositor_interface.name) == 0) {
+		client->subcompositor = wl_registry_bind(registry, name,
+			&wl_subcompositor_interface, 1);
 	} else if (strcmp(interface, xdg_wm_base_interface.name) == 0) {
 		client->wm_base = wl_registry_bind(registry, name,
 			&xdg_wm_base_interface, 1);
@@ -556,6 +579,40 @@ static bool parse_color(const char *value, uint32_t *color, bool *has_alpha) {
 	*color = (alpha << 24) | rgb;
 	*has_alpha = len == 8;
 	return true;
+}
+
+/* `WxH@X,Y:RRGGBB[AA]`: the subsurface's size, its offset inside the window and
+ * its colour — the three numbers a scenario needs to know what it covers. */
+static bool parse_subsurface(const char *value, int *width, int *height,
+		int *x, int *y, uint32_t *color, bool *has_alpha) {
+	char copy[128];
+	size_t length = strlen(value);
+	if (length == 0 || length >= sizeof(copy)) {
+		return false;
+	}
+	memcpy(copy, value, length + 1);
+
+	char *at = strchr(copy, '@');
+	if (at == NULL) {
+		return false;
+	}
+	char *colon = strchr(at, ':');
+	if (colon == NULL) {
+		return false;
+	}
+	*at = '\0';
+	*colon = '\0';
+
+	if (!parse_size(copy, width, height)) {
+		return false;
+	}
+	if (sscanf(at + 1, "%d,%d", x, y) != 2) {
+		return false;
+	}
+	if (!parse_color(colon + 1, color, has_alpha)) {
+		return false;
+	}
+	return *width > 0 && *height > 0;
 }
 
 /* --- the popup ---------------------------------------------------------- */
@@ -894,6 +951,15 @@ int main(int argc, char **argv) {
 				fprintf(stderr, "test-toplevel: --popup-size wants WxH\n");
 				return 1;
 			}
+		} else if (strcmp(argv[i], "--subsurface") == 0 && i + 1 < argc) {
+			if (!parse_subsurface(argv[++i], &client.sub_width,
+					&client.sub_height, &client.sub_x, &client.sub_y,
+					&client.sub_color, &client.sub_has_alpha)) {
+				fprintf(stderr, "test-toplevel: --subsurface wants "
+					"WxH@X,Y:RRGGBB[AA]\n");
+				return 1;
+			}
+			client.has_subsurface = true;
 		} else {
 			fprintf(stderr, "usage: %s [--size WxH] [--color RRGGBB[AA]]"
 				" [--toggle RRGGBB[AA]] [--popup [--popup-toggle]"
@@ -901,6 +967,7 @@ int main(int argc, char **argv) {
 				" [--popup-size WxH]] [--layer-shell [--anchor EDGE]"
 				" [--margin N] [--layer L]]"
 				" [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]"
+				" [--subsurface WxH@X,Y:RRGGBB[AA]]"
 				" [--scale N] [--fractional-scale]\n", argv[0]);
 			return 1;
 		}
@@ -926,6 +993,20 @@ int main(int argc, char **argv) {
 	}
 
 	client.surface = wl_compositor_create_surface(client.compositor);
+	if (client.has_subsurface) {
+		if (client.subcompositor == NULL) {
+			fprintf(stderr, "test-toplevel: no wl_subcompositor\n");
+			return 1;
+		}
+		client.sub_surface = wl_compositor_create_surface(client.compositor);
+		client.subsurface = wl_subcompositor_get_subsurface(
+			client.subcompositor, client.sub_surface, client.surface);
+		wl_subsurface_set_position(client.subsurface, client.sub_x,
+			client.sub_y);
+		// Desynchronized, like a video overlay: its commits are its own and the
+		// parent's frames do not wait for them
+		wl_subsurface_set_desync(client.subsurface);
+	}
 	if (client.wants_fractional_scale) {
 		if (client.fractional_manager == NULL) {
 			fprintf(stderr,
@@ -995,6 +1076,12 @@ int main(int argc, char **argv) {
 	}
 	if (!draw(&client)) {
 		fprintf(stderr, "test-toplevel: cannot create the buffer\n");
+		return 1;
+	}
+	if (client.has_subsurface && !draw_solid(&client, client.sub_surface,
+			client.sub_width, client.sub_height, client.sub_color,
+			client.sub_has_alpha)) {
+		fprintf(stderr, "test-toplevel: cannot create the subsurface's buffer\n");
 		return 1;
 	}
 	client.mapped = true;
