@@ -3382,11 +3382,14 @@ static struct client *client_at(struct wm *wm, double lx, double ly,
 	return NULL;
 }
 
-static void process_cursor_motion(struct wm *wm, uint32_t time_msec) {
+/* The pointer at a point in layout coordinates: the window under it, the focus
+ * the seat has while it is there, and the surface it is over. The devices call
+ * it with the cursor's position, `pointer` with a scenario's. */
+static void process_cursor_motion_at(struct wm *wm, double lx, double ly,
+		uint32_t time_msec) {
 	double sx = 0, sy = 0;
 	struct wlr_surface *surface = NULL;
-	struct client *client = client_at(wm, wm->cursor->x, wm->cursor->y,
-		&surface, &sx, &sy);
+	struct client *client = client_at(wm, lx, ly, &surface, &sx, &sy);
 	wm->pointer_client = client != NULL ? client->id : 0;
 
 	if (surface == NULL) {
@@ -3397,6 +3400,21 @@ static void process_cursor_motion(struct wm *wm, uint32_t time_msec) {
 	// A motion without an enter is a position update for a surface the pointer is
 	// already over, which is what keeps hover effects alive
 	wlr_seat_pointer_notify_motion(wm->seat, time_msec, sx, sy);
+}
+
+static void process_cursor_motion(struct wm *wm, uint32_t time_msec) {
+	process_cursor_motion_at(wm, wm->cursor->x, wm->cursor->y, time_msec);
+}
+
+/* A button press or release from any source. The one rule here is click to
+ * focus: the press goes to the window under the pointer and that window takes
+ * the focus, its own decoration included. */
+static void pointer_button(struct wm *wm, uint32_t time_msec, uint32_t button,
+		enum wl_pointer_button_state state) {
+	if (state == WL_POINTER_BUTTON_STATE_PRESSED && wm->pointer_client != 0) {
+		wm_set_focus(wm, wm->pointer_client);
+	}
+	wlr_seat_pointer_notify_button(wm->seat, time_msec, button, state);
 }
 
 static void handle_cursor_motion(struct wl_listener *listener, void *data) {
@@ -3419,14 +3437,7 @@ static void handle_cursor_motion_absolute(struct wl_listener *listener,
 static void handle_cursor_button(struct wl_listener *listener, void *data) {
 	struct wm *wm = wl_container_of(listener, wm, cursor_button);
 	struct wlr_pointer_button_event *event = data;
-
-	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED &&
-			wm->pointer_client != 0) {
-		// Click to focus, the one rule every floating WM has
-		wm_set_focus(wm, wm->pointer_client);
-	}
-	wlr_seat_pointer_notify_button(wm->seat, event->time_msec, event->button,
-		event->state);
+	pointer_button(wm, event->time_msec, event->button, event->state);
 }
 
 static void handle_cursor_axis(struct wl_listener *listener, void *data) {
@@ -3637,6 +3648,33 @@ static void place_client(struct wm *wm, struct client *client) {
 	int offset = ((client->id - 1) % 8) * step;
 	wlr_scene_node_set_position(&client->group->node, box.x + offset,
 		box.y + offset);
+}
+
+/* The hit-test and the click at a point, through the handlers the devices go
+ * through: a scenario cannot move a mouse, and the parts that can be wrong are
+ * the ones after the device — which window the scene says is on top, and whether
+ * a press moves the focus there. The answer is that window, 0 for none, so a
+ * scenario asserts the hit-test itself and not only its decoration. */
+static void cmd_pointer(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc < 3 || argc > 4) {
+		control_reply_err(control, argv[0], "usage: pointer <x> <y> [button]");
+		return;
+	}
+	int lx = atoi(argv[1]), ly = atoi(argv[2]);
+	uint32_t button = argc == 4 ? (uint32_t)atoi(argv[3]) : 0;
+
+	if (wm->cursor != NULL) {
+		wlr_cursor_warp(wm->cursor, NULL, lx, ly);
+	}
+	process_cursor_motion_at(wm, lx, ly, 0);
+	if (button != 0) {
+		pointer_button(wm, 0, button, WL_POINTER_BUTTON_STATE_PRESSED);
+		pointer_button(wm, 0, button, WL_POINTER_BUTTON_STATE_RELEASED);
+	}
+	control_reply(control, "OK pointer %d\n", wm->pointer_client);
 }
 
 int main(int argc, char **argv) {
@@ -3851,6 +3889,7 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "card_outputs", cmd_card_outputs, &wm);
 	control_add_command(wm.control, "signal_client", cmd_signal_client, &wm);
 	control_add_command(wm.control, "focus", cmd_focus, &wm);
+	control_add_command(wm.control, "pointer", cmd_pointer, &wm);
 	control_add_command(wm.control, "wait_mapped", cmd_wait_mapped, &wm);
 	control_add_command(wm.control, "wait_committed", cmd_wait_committed, &wm);
 	control_add_command(wm.control, "wait_popups", cmd_wait_popups, &wm);
