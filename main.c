@@ -5,6 +5,13 @@
  * Layer shell exists for one reason: dwl's scenarios draw a notification or a
  * panel as a layer surface, and the blur behind it is an effect of its own.
  *
+ * With `--wm` it is a compositor you can use instead of one a scenario drives:
+ * the backend comes from the environment (WLR_BACKENDS=wayland, drm, x11), the
+ * outputs and the input devices from that backend, and windows float cascaded
+ * until the tiling arrives (docs/new-wm.md). Everything else — the effects, the
+ * scene, the control channel — is the same code, which is the point: the WM the
+ * project is building starts from here and not from dwl.
+ *
  * Configuration, all by environment, so a scenario can start it without a
  * config file:
  *
@@ -17,6 +24,7 @@
  */
 #include <errno.h>
 #include <inttypes.h>
+#include <xkbcommon/xkbcommon.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -38,8 +46,14 @@
 #include <wlr/render/vulkan.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_buffer.h>
+#include <wlr/backend.h>
+#include <wlr/backend/session.h>
 #include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_cursor.h>
+#include <wlr/types/wlr_keyboard.h>
+#include <wlr/types/wlr_pointer.h>
 #include <wlr/types/wlr_subcompositor.h>
+#include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_ext_background_effect_v1.h>
 #include <wlr/types/wlr_fractional_scale_v1.h>
 #include <wlr/types/wlr_layer_shell_v1.h>
@@ -139,6 +153,9 @@ struct output {
 struct client {
 	struct wm *wm;
 	int id;
+	// `--wm` placed it once, and a client that unmaps and maps again keeps its
+	// place instead of cascading further
+	bool placed;
 	// For signal_client: the test client changes its buffer on SIGUSR1, which
 	// is how a scenario changes the content without depending on time
 	pid_t pid;
@@ -205,6 +222,9 @@ struct card_track {
 struct wm {
 	struct wl_display *display;
 	struct wlr_backend *backend;
+	// The session the DRM backend opened, NULL on the other backends and in the
+	// tests
+	struct wlr_session *session;
 	struct wlr_renderer *renderer;
 	struct wlr_allocator *allocator;
 	struct wlr_scene *scene;
@@ -212,6 +232,23 @@ struct wm {
 	struct wlr_output_layout *output_layout;
 	struct wlr_seat *seat;
 	struct control *control;
+
+	// `--wm`: a compositor with input and outputs of its own, not the fixture a
+	// scenario drives. The tests leave all of this NULL and off, so nothing here
+	// can change what a capture shows
+	bool wm_mode;
+	struct wlr_cursor *cursor;
+	struct wlr_xcursor_manager *cursor_mgr;
+	// The window the pointer is over, for the focus a click gives, 0 for none
+	int pointer_client;
+	struct wl_list keyboards; // struct keyboard.link
+	struct wl_listener new_input;
+	bool new_input_added;
+	struct wl_listener cursor_motion;
+	struct wl_listener cursor_motion_absolute;
+	struct wl_listener cursor_button;
+	struct wl_listener cursor_axis;
+	struct wl_listener cursor_frame;
 
 	struct wl_listener new_output;
 	bool new_output_added;
@@ -339,9 +376,28 @@ static void wm_fini(struct wm *wm) {
 	if (wm->new_layer_surface_added) {
 		wl_list_remove(&wm->new_layer_surface.link);
 	}
+	if (wm->new_input_added) {
+		wl_list_remove(&wm->new_input.link);
+	}
 	control_destroy(wm->control);
+	if (wm->cursor_mgr != NULL) {
+		wlr_xcursor_manager_destroy(wm->cursor_mgr);
+	}
+	if (wm->cursor != NULL) {
+		// wlr_cursor_destroy() refuses a cursor that still has listeners
+		wl_list_remove(&wm->cursor_motion.link);
+		wl_list_remove(&wm->cursor_motion_absolute.link);
+		wl_list_remove(&wm->cursor_button.link);
+		wl_list_remove(&wm->cursor_axis.link);
+		wl_list_remove(&wm->cursor_frame.link);
+		wlr_cursor_destroy(wm->cursor);
+	}
 	if (wm->backend != NULL) {
 		wlr_backend_destroy(wm->backend);
+	}
+	// After the backend: it is what opened the session
+	if (wm->session != NULL) {
+		wlr_session_destroy(wm->session);
 	}
 	if (wm->allocator != NULL) {
 		wlr_allocator_destroy(wm->allocator);
@@ -878,11 +934,21 @@ static void client_apply_focus(struct client *client) {
 	}
 }
 
+/* Defined with the input code below; a test compositor has no keyboard to tell. */
+static void seat_set_focus_keyboard(struct wm *wm, struct client *client);
+
 static void wm_set_focus(struct wm *wm, int id) {
 	wm->focused = id;
 	struct client *client;
+	struct client *focused = NULL;
 	wl_list_for_each(client, &wm->clients, link) {
 		client_apply_focus(client);
+		if (client->id == id) {
+			focused = client;
+		}
+	}
+	if (wm->wm_mode) {
+		seat_set_focus_keyboard(wm, focused);
 	}
 }
 
@@ -1021,6 +1087,9 @@ static void client_apply_effects(struct client *client) {
 	wlr_scene_node_raise_to_top(&client->scene_tree->node);
 }
 
+/* Defined with the `--wm` code below: only that mode places a window. */
+static void place_client(struct wm *wm, struct client *client);
+
 static void handle_client_map(struct wl_listener *listener, void *data) {
 	struct client *client = wl_container_of(listener, client, map);
 	// A buffer is what gives the surface a size, and the effects are sized from it
@@ -1028,6 +1097,10 @@ static void handle_client_map(struct wl_listener *listener, void *data) {
 		client->toplevel->base->surface->current.width,
 		client->toplevel->base->surface->current.height);
 	client->mapped = true;
+	if (client->wm->wm_mode && !client->placed) {
+		client->placed = true;
+		place_client(client->wm, client);
+	}
 	client_apply_effects(client);
 	// A new window takes the focus, and a scenario says otherwise with `focus`
 	wm_set_focus(client->wm, client->id);
@@ -3245,21 +3318,347 @@ static void cmd_quit(struct control *control, int argc, char **argv, void *data)
 	wl_display_terminate(wm->display);
 }
 
+/* --- input (`--wm`) ------------------------------------------------------ */
+
+/* One keyboard of the session. A compositor can have more than one, and the seat
+ * has to be told which of them is typing, so they are kept in a list rather than
+ * assumed to be one. */
+struct keyboard {
+	struct wm *wm;
+	struct wlr_keyboard *wlr_keyboard;
+	struct wl_listener modifiers;
+	struct wl_listener key;
+	struct wl_listener destroy;
+	struct wl_list link; // wm.keyboards
+};
+
+/* The keys are delivered by the seat to the surface that has the focus, so the
+ * focus moving means telling the seat where it went (and with which keyboard
+ * state, or a client receives the keys and not the modifiers). */
+static void seat_set_focus_keyboard(struct wm *wm, struct client *client) {
+	if (client == NULL) {
+		wlr_seat_keyboard_notify_clear_focus(wm->seat);
+		return;
+	}
+	struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(wm->seat);
+	if (keyboard == NULL) {
+		return;
+	}
+	wlr_seat_keyboard_notify_enter(wm->seat,
+		client->toplevel->base->surface, keyboard->keycodes,
+		keyboard->num_keycodes, &keyboard->modifiers);
+}
+
+/* The topmost window under a point in layout coordinates, and the surface inside
+ * it: a popup or a subsurface belongs to its window and gets the pointer events.
+ * The scene decides the order — the focused window was raised — so the node under
+ * the cursor names the group the window lives in, and the group names the client.
+ * The surface comes back NULL over a decoration (a border or a shadow), which is
+ * still a window to click on. */
+static struct client *client_at(struct wm *wm, double lx, double ly,
+		struct wlr_surface **surface, double *sx, double *sy) {
+	struct wlr_scene_node *node = wlr_scene_node_at(&wm->scene->tree.node,
+		lx, ly, NULL, NULL);
+	if (node == NULL) {
+		return NULL;
+	}
+	while (node->parent != NULL && node->parent != &wm->scene->tree) {
+		node = &node->parent->node;
+	}
+
+	struct client *client;
+	wl_list_for_each(client, &wm->clients, link) {
+		if (&client->group->node != node) {
+			continue;
+		}
+		int gx, gy;
+		if (!wlr_scene_node_coords(&client->group->node, &gx, &gy)) {
+			return NULL;
+		}
+		*surface = wlr_xdg_surface_surface_at(client->toplevel->base,
+			lx - gx, ly - gy, sx, sy);
+		return client;
+	}
+	return NULL;
+}
+
+static void process_cursor_motion(struct wm *wm, uint32_t time_msec) {
+	double sx = 0, sy = 0;
+	struct wlr_surface *surface = NULL;
+	struct client *client = client_at(wm, wm->cursor->x, wm->cursor->y,
+		&surface, &sx, &sy);
+	wm->pointer_client = client != NULL ? client->id : 0;
+
+	if (surface == NULL) {
+		wlr_seat_pointer_clear_focus(wm->seat);
+		return;
+	}
+	wlr_seat_pointer_notify_enter(wm->seat, surface, sx, sy);
+	// A motion without an enter is a position update for a surface the pointer is
+	// already over, which is what keeps hover effects alive
+	wlr_seat_pointer_notify_motion(wm->seat, time_msec, sx, sy);
+}
+
+static void handle_cursor_motion(struct wl_listener *listener, void *data) {
+	struct wm *wm = wl_container_of(listener, wm, cursor_motion);
+	struct wlr_pointer_motion_event *event = data;
+	wlr_cursor_move(wm->cursor, &event->pointer->base, event->delta_x,
+		event->delta_y);
+	process_cursor_motion(wm, event->time_msec);
+}
+
+static void handle_cursor_motion_absolute(struct wl_listener *listener,
+		void *data) {
+	struct wm *wm = wl_container_of(listener, wm, cursor_motion_absolute);
+	struct wlr_pointer_motion_absolute_event *event = data;
+	wlr_cursor_warp_absolute(wm->cursor, &event->pointer->base, event->x,
+		event->y);
+	process_cursor_motion(wm, event->time_msec);
+}
+
+static void handle_cursor_button(struct wl_listener *listener, void *data) {
+	struct wm *wm = wl_container_of(listener, wm, cursor_button);
+	struct wlr_pointer_button_event *event = data;
+
+	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED &&
+			wm->pointer_client != 0) {
+		// Click to focus, the one rule every floating WM has
+		wm_set_focus(wm, wm->pointer_client);
+	}
+	wlr_seat_pointer_notify_button(wm->seat, event->time_msec, event->button,
+		event->state);
+}
+
+static void handle_cursor_axis(struct wl_listener *listener, void *data) {
+	struct wm *wm = wl_container_of(listener, wm, cursor_axis);
+	struct wlr_pointer_axis_event *event = data;
+	wlr_seat_pointer_notify_axis(wm->seat, event->time_msec,
+		event->orientation, event->delta, event->delta_discrete,
+		event->source, event->relative_direction);
+}
+
+static void handle_cursor_frame(struct wl_listener *listener, void *data) {
+	struct wm *wm = wl_container_of(listener, wm, cursor_frame);
+	wlr_seat_pointer_notify_frame(wm->seat);
+}
+
+static void focus_next(struct wm *wm) {
+	if (wl_list_empty(&wm->clients)) {
+		return;
+	}
+	struct client *client;
+	struct client *last = wl_container_of(wm->clients.prev, last, link);
+	wl_list_for_each(client, &wm->clients, link) {
+		if (client->id == wm->focused) {
+			struct client *next = wl_container_of(client->link.next, next,
+				link);
+			// wl_list is circular: past the last comes the first
+			wm_set_focus(wm, next->id);
+			return;
+		}
+	}
+	wm_set_focus(wm, last->id);
+}
+
+/* Super, as on every other compositor of this family: the keys shadowed here are
+ * not sent to the client, and everything else is. */
+static bool handle_keybinding(struct wm *wm, xkb_keysym_t sym) {
+	switch (sym) {
+	case XKB_KEY_Escape:
+		wl_display_terminate(wm->display);
+		return true;
+	case XKB_KEY_q: {
+		struct client *client = find_client(wm, wm->focused);
+		if (client != NULL) {
+			wlr_xdg_toplevel_send_close(client->toplevel);
+		}
+		return true;
+	}
+	case XKB_KEY_Tab:
+		focus_next(wm);
+		return true;
+	}
+	return false;
+}
+
+static void handle_keyboard_modifiers(struct wl_listener *listener,
+		void *data) {
+	struct keyboard *keyboard = wl_container_of(listener, keyboard, modifiers);
+	wlr_seat_set_keyboard(keyboard->wm->seat, keyboard->wlr_keyboard);
+	wlr_seat_keyboard_notify_modifiers(keyboard->wm->seat,
+		&keyboard->wlr_keyboard->modifiers);
+}
+
+static void handle_keyboard_key(struct wl_listener *listener, void *data) {
+	struct keyboard *keyboard = wl_container_of(listener, keyboard, key);
+	struct wm *wm = keyboard->wm;
+	struct wlr_keyboard_key_event *event = data;
+	struct wlr_keyboard *wlr_keyboard = keyboard->wlr_keyboard;
+
+	// xkb wants the evdev keycode, and the protocol carries it offset by eight
+	uint32_t keycode = event->keycode + 8;
+	const xkb_keysym_t *syms = NULL;
+	int nsyms = xkb_state_key_get_syms(wlr_keyboard->xkb_state, keycode, &syms);
+
+	bool handled = false;
+	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED &&
+			(wlr_keyboard_get_modifiers(wlr_keyboard) & WLR_MODIFIER_LOGO)) {
+		for (int i = 0; i < nsyms; i++) {
+			handled = handle_keybinding(wm, syms[i]) || handled;
+		}
+	}
+	if (!handled) {
+		wlr_seat_set_keyboard(wm->seat, wlr_keyboard);
+		wlr_seat_keyboard_notify_key(wm->seat, event->time_msec,
+			event->keycode, event->state);
+	}
+}
+
+static void handle_keyboard_destroy(struct wl_listener *listener, void *data) {
+	struct keyboard *keyboard = wl_container_of(listener, keyboard, destroy);
+	wl_list_remove(&keyboard->modifiers.link);
+	wl_list_remove(&keyboard->key.link);
+	wl_list_remove(&keyboard->destroy.link);
+	wl_list_remove(&keyboard->link);
+	free(keyboard);
+}
+
+static void keyboard_create(struct wm *wm, struct wlr_input_device *device) {
+	struct wlr_keyboard *wlr_keyboard = wlr_keyboard_from_input_device(device);
+	struct keyboard *keyboard = calloc(1, sizeof(*keyboard));
+	if (keyboard == NULL) {
+		return;
+	}
+
+	struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+	struct xkb_keymap *keymap = context != NULL
+		? xkb_keymap_new_from_names(context, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS)
+		: NULL;
+	if (keymap == NULL) {
+		wlr_log(WLR_ERROR, "fx-test: no keymap for the keyboard");
+		xkb_context_unref(context);
+		free(keyboard);
+		return;
+	}
+	wlr_keyboard_set_keymap(wlr_keyboard, keymap);
+	xkb_keymap_unref(keymap);
+	xkb_context_unref(context);
+	wlr_keyboard_set_repeat_info(wlr_keyboard, 25, 600);
+
+	keyboard->wm = wm;
+	keyboard->wlr_keyboard = wlr_keyboard;
+	keyboard->modifiers.notify = handle_keyboard_modifiers;
+	wl_signal_add(&wlr_keyboard->events.modifiers, &keyboard->modifiers);
+	keyboard->key.notify = handle_keyboard_key;
+	wl_signal_add(&wlr_keyboard->events.key, &keyboard->key);
+	keyboard->destroy.notify = handle_keyboard_destroy;
+	wl_signal_add(&device->events.destroy, &keyboard->destroy);
+	wl_list_insert(&wm->keyboards, &keyboard->link);
+
+	wlr_seat_set_keyboard(wm->seat, wlr_keyboard);
+}
+
+static void handle_new_input(struct wl_listener *listener, void *data) {
+	struct wm *wm = wl_container_of(listener, wm, new_input);
+	struct wlr_input_device *device = data;
+
+	wlr_log(WLR_DEBUG, "fx-test: input device %s", device->name);
+
+	switch (device->type) {
+	case WLR_INPUT_DEVICE_KEYBOARD:
+		keyboard_create(wm, device);
+		// A keyboard that arrives after a window has the focus is the one that
+		// will type into it, so the seat is told where the focus is again
+		seat_set_focus_keyboard(wm, find_client(wm, wm->focused));
+		break;
+	case WLR_INPUT_DEVICE_POINTER:
+	case WLR_INPUT_DEVICE_TOUCH:
+	case WLR_INPUT_DEVICE_TABLET:
+		wlr_cursor_attach_input_device(wm->cursor, device);
+		break;
+	default:
+		break;
+	}
+
+	uint32_t capabilities = WL_SEAT_CAPABILITY_POINTER;
+	if (!wl_list_empty(&wm->keyboards)) {
+		capabilities |= WL_SEAT_CAPABILITY_KEYBOARD;
+	}
+	wlr_seat_set_capabilities(wm->seat, capabilities);
+}
+
+/* Wires the seat to the devices the backend provides. Called before the backend
+ * starts, so the devices it announces during `wlr_backend_start()` reach
+ * handle_new_input(). */
+static bool wm_input_init(struct wm *wm) {
+	wm->cursor = wlr_cursor_create();
+	if (wm->cursor == NULL) {
+		return false;
+	}
+	wlr_cursor_attach_output_layout(wm->cursor, wm->output_layout);
+
+	wm->cursor_mgr = wlr_xcursor_manager_create(NULL, 24);
+	if (wm->cursor_mgr == NULL) {
+		return false;
+	}
+	// The image is per scale, and a cursor set before an output exists is not
+	// drawn: the first output is the moment it can be
+	wlr_xcursor_manager_load(wm->cursor_mgr, 1);
+	wlr_cursor_set_xcursor(wm->cursor, wm->cursor_mgr, "default");
+
+	wm->cursor_motion.notify = handle_cursor_motion;
+	wl_signal_add(&wm->cursor->events.motion, &wm->cursor_motion);
+	wm->cursor_motion_absolute.notify = handle_cursor_motion_absolute;
+	wl_signal_add(&wm->cursor->events.motion_absolute,
+		&wm->cursor_motion_absolute);
+	wm->cursor_button.notify = handle_cursor_button;
+	wl_signal_add(&wm->cursor->events.button, &wm->cursor_button);
+	wm->cursor_axis.notify = handle_cursor_axis;
+	wl_signal_add(&wm->cursor->events.axis, &wm->cursor_axis);
+	wm->cursor_frame.notify = handle_cursor_frame;
+	wl_signal_add(&wm->cursor->events.frame, &wm->cursor_frame);
+
+	wm->new_input.notify = handle_new_input;
+	wl_signal_add(&wm->backend->events.new_input, &wm->new_input);
+	wm->new_input_added = true;
+	return true;
+}
+
+/* Floating, cascaded, wrapped inside the output: this compositor does not tile.
+ * dwl's arrange() is what the new WM ports next (docs/new-wm.md), and until then
+ * a window keeps the size it asked for and lands 40 px off the one before it. */
+static void place_client(struct wm *wm, struct client *client) {
+	struct wlr_box box;
+	wlr_output_layout_get_box(wm->output_layout, NULL, &box);
+	if (box.width <= 0 || box.height <= 0) {
+		return;
+	}
+	int step = 40;
+	int offset = ((client->id - 1) % 8) * step;
+	wlr_scene_node_set_position(&client->group->node, box.x + offset,
+		box.y + offset);
+}
+
 int main(int argc, char **argv) {
 	bool debug = false;
+	bool wm_mode = false;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "-d") == 0) {
 			debug = true;
+		} else if (strcmp(argv[i], "--wm") == 0) {
+			wm_mode = true;
 		} else {
-			fprintf(stderr, "usage: %s [-d]\n", argv[0]);
+			fprintf(stderr, "usage: %s [-d] [--wm]\n", argv[0]);
 			return 1;
 		}
 	}
 	wlr_log_init(debug ? WLR_DEBUG : WLR_INFO, NULL);
 
 	struct wm wm = {0};
+	wm.wm_mode = wm_mode;
 	wl_list_init(&wm.outputs);
 	wl_list_init(&wm.clients);
+	wl_list_init(&wm.keyboards);
 	wl_list_init(&wm.layer_surfaces);
 	wl_list_init(&wm.popup_watches);
 	wm.popup_wait = -1;
@@ -3275,9 +3674,22 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 
-	wm.backend = wlr_headless_backend_create(wl_display_get_event_loop(wm.display));
+	if (wm_mode) {
+		// The backend the user runs it on: a nested Wayland window, an X11 window,
+		// or the seat itself (drm), chosen with WLR_BACKENDS as usual
+		wm.backend = wlr_backend_autocreate(wl_display_get_event_loop(wm.display),
+			&wm.session);
+	} else {
+		wm.backend = wlr_headless_backend_create(
+			wl_display_get_event_loop(wm.display));
+	}
 	if (wm.backend == NULL) {
-		wlr_log(WLR_ERROR, "fx-test: cannot create the headless backend");
+		if (wm_mode) {
+			wlr_log(WLR_ERROR, "fx-test: cannot create a backend (see "
+				"WLR_BACKENDS)");
+		} else {
+			wlr_log(WLR_ERROR, "fx-test: cannot create the headless backend");
+		}
 		goto error_display;
 	}
 
@@ -3403,12 +3815,26 @@ int main(int argc, char **argv) {
 	wl_signal_add(&wm.backend->events.new_output, &wm.new_output);
 	wm.new_output_added = true;
 
+	if (wm_mode && !wm_input_init(&wm)) {
+		wlr_log(WLR_ERROR, "fx-test: cannot set up the input");
+		goto error_allocator;
+	}
+
 	if (!wlr_backend_start(wm.backend)) {
 		wlr_log(WLR_ERROR, "fx-test: the backend did not start");
 		goto error_allocator;
 	}
 
+	// In `--wm` the channel is not the one the tests drive, so a compositor a
+	// scenario runs and one you use do not fight over the same socket
 	const char *control_path = getenv("FX_TEST_CONTROL");
+	char wm_control_path[256];
+	if (control_path == NULL && wm_mode) {
+		const char *runtime = getenv("XDG_RUNTIME_DIR");
+		snprintf(wm_control_path, sizeof(wm_control_path), "%s/fx-test-wm.sock",
+			runtime != NULL ? runtime : "/tmp");
+		control_path = wm_control_path;
+	}
 	wm.control = control_create(wm.display,
 		control_path != NULL ? control_path : DEFAULT_CONTROL);
 	if (wm.control == NULL) {
@@ -3452,18 +3878,27 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "dump_partial", cmd_dump_partial, &wm);
 	control_add_command(wm.control, "quit", cmd_quit, &wm);
 
-	// The output is created after the listeners, so it goes through add_output()
-	struct wlr_output *wlr_output = wlr_headless_add_output(wm.backend,
-		env_int("FX_TEST_WIDTH", DEFAULT_WIDTH),
-		env_int("FX_TEST_HEIGHT", DEFAULT_HEIGHT));
-	if (wlr_output == NULL) {
-		wlr_log(WLR_ERROR, "fx-test: cannot create the headless output");
-		goto error_allocator;
+	// The output is created after the listeners, so it goes through add_output().
+	// In `--wm` the backend brings its own, drawn in a window or on a connector
+	if (!wm_mode) {
+		struct wlr_output *wlr_output = wlr_headless_add_output(wm.backend,
+			env_int("FX_TEST_WIDTH", DEFAULT_WIDTH),
+			env_int("FX_TEST_HEIGHT", DEFAULT_HEIGHT));
+		if (wlr_output == NULL) {
+			wlr_log(WLR_ERROR, "fx-test: cannot create the headless output");
+			goto error_allocator;
+		}
 	}
 
 	const char *socket = wl_display_add_socket_auto(wm.display);
 	if (socket == NULL) {
 		wlr_log(WLR_ERROR, "fx-test: cannot create the wayland socket");
+		goto error_allocator;
+	}
+	// A client started from here connects to this compositor, also when it was
+	// started inside another session and inherited that one's socket name
+	if (setenv("WAYLAND_DISPLAY", socket, 1) != 0) {
+		wlr_log(WLR_ERROR, "fx-test: cannot set WAYLAND_DISPLAY");
 		goto error_allocator;
 	}
 	// The harness reads this line to know where to connect

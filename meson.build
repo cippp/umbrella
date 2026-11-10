@@ -19,6 +19,8 @@ wlroots_dep = dependency('wlroots-0.21')
 wayland_server_dep = dependency('wayland-server')
 wayland_client_dep = dependency('wayland-client')
 pixman_dep = dependency('pixman-1')
+# `--wm` turns a keycode into a keysym; the tests never see a key
+xkbcommon_dep = dependency('xkbcommon')
 
 add_project_arguments(
 	'-D_POSIX_C_SOURCE=200809L',
@@ -124,7 +126,7 @@ fx_test_exe = executable(
 	'fx-test',
 	'main.c',
 	layer_shell_server_header,
-	dependencies: [control_dep, pixman_dep],
+	dependencies: [control_dep, pixman_dep, xkbcommon_dep],
 )
 
 test_toplevel = executable(
