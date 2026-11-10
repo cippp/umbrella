@@ -150,6 +150,15 @@ static void handle_lines(struct control *control) {
 
 static int handle_client_readable(int fd, uint32_t mask, void *data) {
 	struct control *control = data;
+
+	// The socket is the one this connection was accepted on. A source that
+	// outlived its socket would be woken by whatever fd number came next and
+	// read from that instead — a wayland client's socket blocks, and the whole
+	// compositor with it.
+	if (fd != control->client_fd) {
+		return 0;
+	}
+
 	char buf[4096];
 	ssize_t n = read(fd, buf, sizeof(buf));
 
@@ -162,9 +171,15 @@ static int handle_client_readable(int fd, uint32_t mask, void *data) {
 		// The harness disconnected. The compositor keeps running: a client that
 		// goes away (Ctrl-C, a script that ends) must not take the session with
 		// it. The harness quits the compositor with a command or a signal.
+		//
+		// The source goes before the fd: leaving it behind is what made a closed
+		// channel freeze the compositor later, when the number was reused.
+		if (control->client_source != NULL) {
+			wl_event_source_remove(control->client_source);
+			control->client_source = NULL;
+		}
 		close(fd);
 		control->client_fd = -1;
-		control->client_source = NULL;
 		control->lines_len = 0;
 		return 0;
 	}
@@ -194,11 +209,16 @@ static int handle_listen_readable(int fd, uint32_t mask, void *data) {
 	}
 
 	// Non-blocking, like the clients wayland accepts: the event loop says when
-	// there is something, and a read must never be able to block it.
+	// there is something, and a read must never be able to block it. A socket
+	// left blocking is not a slow connection, it is a stopped compositor, so a
+	// failure here refuses the connection instead of watching it.
 	fcntl(client, F_SETFD, FD_CLOEXEC);
 	int flags = fcntl(client, F_GETFL);
-	if (flags >= 0) {
-		fcntl(client, F_SETFL, flags | O_NONBLOCK);
+	if (flags < 0 || fcntl(client, F_SETFL, flags | O_NONBLOCK) < 0) {
+		wlr_log(WLR_ERROR, "control: cannot make the connection "
+			"non-blocking: %s", strerror(errno));
+		close(client);
+		return 0;
 	}
 	if (control->client_fd >= 0) {
 		// One connection at a time: a second harness on the same socket would

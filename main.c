@@ -50,6 +50,7 @@
 #include <wlr/backend/session.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
+#include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_pointer.h>
 #include <wlr/types/wlr_subcompositor.h>
@@ -156,6 +157,9 @@ struct client {
 	// `--wm` placed it once, and a client that unmaps and maps again keeps its
 	// place instead of cascading further
 	bool placed;
+	// The surface size the decorations were built for: a client that resizes has
+	// them rebuilt, or the border is left around the size it first had
+	int effect_width, effect_height;
 	// For signal_client: the test client changes its buffer on SIGUSR1, which
 	// is how a scenario changes the content without depending on time
 	pid_t pid;
@@ -1085,6 +1089,8 @@ static void client_apply_effects(struct client *client) {
 
 	// The window is created before the effects, so it has to stay on top
 	wlr_scene_node_raise_to_top(&client->scene_tree->node);
+	client->effect_width = width;
+	client->effect_height = height;
 }
 
 /* Defined with the `--wm` code below: only that mode places a window. */
@@ -1300,9 +1306,16 @@ static void handle_client_commit(struct wl_listener *listener, void *data) {
 	// changed, since the decorations are destroyed and rebuilt on every call and
 	// a client commits on every frame it draws
 	if (client->mapped) {
+		struct wlr_surface *surface = client->toplevel->base->surface;
 		bool has_effect = wlr_ext_background_effect_v1_get_surface_state(
-			client->toplevel->base->surface) != NULL;
-		if (has_effect != client->has_effect_object) {
+			surface) != NULL;
+		// A client that resizes (a terminal draws its own title bar, and a
+		// tiled one is configured) needs its decorations cut again for the new
+		// size: the border sized for the first buffer is a frame around a window
+		// that outgrew it
+		bool resized = client->effect_width != surface->current.width ||
+			client->effect_height != surface->current.height;
+		if (has_effect != client->has_effect_object || resized) {
 			client->has_effect_object = has_effect;
 			client_apply_effects(client);
 		}
@@ -3411,6 +3424,10 @@ static void process_cursor_motion(struct wm *wm, uint32_t time_msec) {
  * the focus, its own decoration included. */
 static void pointer_button(struct wm *wm, uint32_t time_msec, uint32_t button,
 		enum wl_pointer_button_state state) {
+	wlr_log(WLR_DEBUG, "fx-test: button %u %s at %.0f,%.0f over client %d",
+		button, state == WL_POINTER_BUTTON_STATE_PRESSED ? "down" : "up",
+		wm->cursor != NULL ? wm->cursor->x : -1,
+		wm->cursor != NULL ? wm->cursor->y : -1, wm->pointer_client);
 	if (state == WL_POINTER_BUTTON_STATE_PRESSED && wm->pointer_client != 0) {
 		wm_set_focus(wm, wm->pointer_client);
 	}
@@ -3505,6 +3522,9 @@ static void handle_keyboard_key(struct wl_listener *listener, void *data) {
 	struct wm *wm = keyboard->wm;
 	struct wlr_keyboard_key_event *event = data;
 	struct wlr_keyboard *wlr_keyboard = keyboard->wlr_keyboard;
+
+	wlr_log(WLR_DEBUG, "fx-test: key %u %s", event->keycode,
+		event->state == WL_KEYBOARD_KEY_STATE_PRESSED ? "down" : "up");
 
 	// xkb wants the evdev keycode, and the protocol carries it offset by eight
 	uint32_t keycode = event->keycode + 8;
@@ -3769,6 +3789,14 @@ int main(int argc, char **argv) {
 		wm.renderer);
 	if (compositor == NULL) {
 		wlr_log(WLR_ERROR, "fx-test: cannot create wl_compositor");
+		goto error_allocator;
+	}
+
+	// The clipboard and the primary selection. A terminal asks for the global
+	// before it draws anything and refuses to start without it (`foot`: "no
+	// clipboard available"), and drag and drop needs it as well.
+	if (wlr_data_device_manager_create(wm.display) == NULL) {
+		wlr_log(WLR_ERROR, "fx-test: cannot create wl_data_device_manager");
 		goto error_allocator;
 	}
 
