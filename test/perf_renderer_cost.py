@@ -22,7 +22,7 @@ renderer's own timer measures it, GPU included, and the samples come out of
 `perf_stop` as nanoseconds — the same three commands as dwl's control channel, so
 the same scenario measures the same thing in both compositors.
 
-Measured here (Mesa/iris, 1280x720, medians of 39 frames):
+Measured here (Mesa/iris, 1280x720, medians of 40 frames):
 
     workload             cache off   cache on          GLES2 (off/on)
     far, 10x10               0.09 ms     0.09 ms         0.36 / 0.36 ms
@@ -99,16 +99,20 @@ def measure(compositor, cache):
     for name, rect in WORKLOADS:
         tag = "%s-%d" % (name.split(",")[0].replace(" ", "_"), cache)
         samples = workload(compositor, rect, tag)
-        # The timer of a frame is read on the frame after it, so the last frame
-        # of a workload has no reading: one sample fewer is the expected
-        # outcome, none at all is a broken measurement
-        if len(samples) < FRAMES - 2:
+        # Every frame of the workload has a reading: the compositor holds the
+        # timers of the frames still on the GPU and waits for them instead of
+        # dropping the sample, which is what a slow GPU used to do to a
+        # whole-output workload (no samples at all on the second card). One
+        # missing reading is a frame whose pass never ran, and that is worth
+        # failing over.
+        if len(samples) < FRAMES - 1:
             raise fx.ScenarioError("%s: %d samples for %d frames"
                                    % (name, len(samples), FRAMES))
         results[name] = {
             "median": statistics.median(samples),
             "mean": statistics.mean(samples),
             "p95": sorted(samples)[int(len(samples) * 0.95)],
+            "n": len(samples),
         }
     return results
 
@@ -131,9 +135,10 @@ def main():
         off = measure(compositor, 0)
         on = measure(compositor, 1)
 
-    print("perf_renderer_cost (%s, %dx%d, median of %d frames):"
+    counts = [r["n"] for r in list(off.values()) + list(on.values())]
+    print("perf_renderer_cost (%s, %dx%d, median of %d frames each):"
           % (os.environ.get("WLR_RENDERER", "default"), WIDTH, HEIGHT,
-             FRAMES - 1))
+             min(counts)))
     print("  %-18s %10s %10s %10s" % ("workload", "cache off", "cache on",
                                       "ratio"))
     for name, _ in WORKLOADS:

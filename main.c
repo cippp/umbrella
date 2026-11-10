@@ -93,6 +93,22 @@ struct wallpaper {
 
 struct wm;
 
+/* A frame's timer can only be read once the GPU has finished that frame, and on
+ * a slow GPU that is more than one frame later. With one timer the commit of the
+ * next frame finished it before anything was read, the reading came back -1 and
+ * the sample was dropped: a whole-output workload on the second card reported no
+ * samples at all. Hence a ring - each measured frame gets its own timer, and the
+ * reading is taken when the slot comes round again. Reusing a slot is also what
+ * bounds how far the GPU may fall behind: the benchmark waits for the frame that
+ * used it, so the queue cannot grow while the numbers are being taken. */
+#define PERF_TIMERS 4
+
+struct perf_timer {
+	struct wlr_scene_timer timer;
+	// The frame this timer measured is on the GPU, waiting to be read
+	bool measuring;
+};
+
 struct output {
 	struct wm *wm;
 	struct wlr_output *wlr_output;
@@ -106,10 +122,9 @@ struct output {
 	// the wallpaper and below every window
 	struct wlr_scene_optimized_blur *blur_cache;
 
-	// The render timer of the last frame, for `perf`: it is read on the frame
-	// after the commit that filled it, because the GPU may still have been
-	// running when the commit returned
-	struct wlr_scene_timer render_timer;
+	// `perf`: one timer per frame that is still in flight
+	struct perf_timer perf_timers[PERF_TIMERS];
+	int perf_next;
 
 	struct wl_listener frame;
 	struct wl_listener commit;
@@ -264,8 +279,6 @@ struct wm {
 	// frame a `perf_frame` command is waiting for. Only recorded while sampling,
 	// so the normal path does not pay for the timer
 	bool perf_sampling;
-	// The first reading belongs to a frame from before the workload
-	bool perf_skip;
 	bool perf_pending;
 	struct wlr_output *perf_output;
 	int perf_sample_count;
@@ -454,6 +467,34 @@ static bool animation_update(struct wm *wm) {
 	return running;
 }
 
+/* Takes the reading out of a slot and gives the slot back. The duration is only
+ * there once the GPU has finished that frame; waiting for it here, inside the
+ * benchmark, is what turns "the GPU was still running" into a sample instead of
+ * a gap. Bounded, because a frame whose timestamps never arrive (its pass was
+ * never submitted) must not hang the compositor - the same bound the renderer
+ * uses before it destroys a timer. */
+static void perf_timer_release(struct wm *wm, struct perf_timer *slot) {
+	if (!slot->measuring) {
+		return;
+	}
+	slot->measuring = false;
+
+	if (slot->timer.render_timer == NULL &&
+			slot->timer.pre_render_duration == 0) {
+		// Nothing was measured: the commit never got to create the timer
+		return;
+	}
+
+	wlr_scene_timer_wait(&slot->timer, 200 * 1000 * 1000);
+	int64_t duration = wlr_scene_timer_get_duration_ns(&slot->timer);
+	wlr_scene_timer_finish(&slot->timer);
+	slot->timer = (struct wlr_scene_timer){0};
+
+	if (duration > 0 && wm->perf_sample_count < 4096) {
+		wm->perf_samples[wm->perf_sample_count++] = duration;
+	}
+}
+
 static void handle_output_frame(struct wl_listener *listener, void *data) {
 	struct output *output = wl_container_of(listener, output, frame);
 	struct wm *wm = output->wm;
@@ -463,22 +504,18 @@ static void handle_output_frame(struct wl_listener *listener, void *data) {
 	// The answer says whether another frame is needed.
 	const bool animating = animation_update(wm);
 
-	// The timer is read here, not right after the commit that filled it: the
-	// duration includes work the GPU may still have been doing when the commit
-	// returned, and it is ready by the next frame. dwl samples its render time
-	// the same way, so the two compositors' numbers mean the same thing
-	if (wm->perf_sampling) {
-		int64_t duration = wlr_scene_timer_get_duration_ns(&output->render_timer);
-		if (wm->perf_skip) {
-			wm->perf_skip = false;
-		} else if (duration > 0 && wm->perf_sample_count < 4096) {
-			wm->perf_samples[wm->perf_sample_count++] = duration;
-		}
-	}
-
+	// The timer of the frame this one replaces is read here: the reading is taken
+	// when the slot comes round again, not on the frame after the commit that
+	// filled it, because on a slow GPU the pass is still running by then. dwl
+	// samples its render time the same way, so the two compositors' numbers mean
+	// the same thing
 	struct wlr_scene_output_state_options options = {0};
 	if (wm->perf_sampling) {
-		options.timer = &output->render_timer;
+		struct perf_timer *slot =
+			&output->perf_timers[output->perf_next++ % PERF_TIMERS];
+		perf_timer_release(wm, slot);
+		options.timer = &slot->timer;
+		slot->measuring = true;
 	}
 	if (!wlr_scene_output_commit(output->scene_output, &options)) {
 		return;
@@ -2546,13 +2583,20 @@ static void cmd_perf_start(struct control *control, int argc, char **argv,
 		return;
 	}
 
-	wm->perf_sample_count = 0;
-	wm->perf_skip = true;
-	wm->perf_sampling = true;
+	// The timers of the previous workload may still be in flight: wait for them
+	// and throw their readings away, so the first sample is the first frame of
+	// this workload
+	wm->perf_sampling = false;
 	struct output *output;
 	wl_list_for_each(output, &wm->outputs, link) {
-		output->render_timer = (struct wlr_scene_timer){0};
+		for (int i = 0; i < PERF_TIMERS; i++) {
+			perf_timer_release(wm, &output->perf_timers[i]);
+		}
+		output->perf_next = 0;
 	}
+
+	wm->perf_sample_count = 0;
+	wm->perf_sampling = true;
 
 	control_reply_ok(control, argv[0]);
 }
@@ -2605,11 +2649,14 @@ static void cmd_perf_stop(struct control *control, int argc, char **argv,
 		return;
 	}
 
+	// The last few frames are still on the GPU: their readings are the last
+	// samples of the workload, so they are waited for here rather than lost
 	wm->perf_sampling = false;
 	struct output *output;
 	wl_list_for_each(output, &wm->outputs, link) {
-		wlr_scene_timer_finish(&output->render_timer);
-		output->render_timer = (struct wlr_scene_timer){0};
+		for (int i = 0; i < PERF_TIMERS; i++) {
+			perf_timer_release(wm, &output->perf_timers[i]);
+		}
 	}
 
 	FILE *file = fopen(argv[1], "w");
