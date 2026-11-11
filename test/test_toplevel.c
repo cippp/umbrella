@@ -11,6 +11,7 @@
  *                 [--layer-shell [--anchor EDGE] [--margin N] [--layer L]]
  *                 [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]
  *                 [--subsurface WxH@X,Y:RRGGBB[AA]]
+ *                 [--geometry X,Y,WxH]
  *                 [--scale N] [--fractional-scale]
  *
  * `--layer-shell` makes it a layer-shell surface instead of a toplevel: a
@@ -52,6 +53,16 @@
  * more than one scene buffer, which is what an overview's card has to cover —
  * mirroring only the parent's buffer would leave a hole where the subsurface
  * draws.
+ *
+ * `--geometry` is the window geometry the client declares, in surface-local
+ * coordinates and possibly negative: what the window *is*, as opposed to what
+ * its buffer is. A client that draws its own title bar in a subsurface above
+ * its buffer declares `--subsurface 200x26@0,-26:cccccc --geometry 0,-26,200x176`
+ * — the title bar is part of the window and outside the surface — which is how
+ * foot does its client-side decorations. It is also what a toolkit does the
+ * other way round, insetting its window inside a surface that carries a shadow.
+ * A compositor that frames the buffer instead of the box is a frame around part
+ * of the window, and a point inside the box can land outside the surface.
  *
  * `--scale N` draws the buffer at N pixels per surface-local unit, and
  * `--fractional-scale` makes the compositor's preferred scale decide it, as a
@@ -100,6 +111,7 @@ struct rect {
 	int x, y, width, height;
 };
 
+
 struct client {
 	const char *control_path;
 	struct wl_display *display;
@@ -121,6 +133,10 @@ struct client {
 	struct xdg_surface *xdg_surface;
 	struct xdg_toplevel *toplevel;
 	bool configured;
+	// The window box the client declares; the buffer may be bigger (a client
+	// side title bar in a subsurface) or the box may be an inset of it
+	struct rect geometry;
+	bool has_geometry;
 
 	// The pixels per surface-local unit of every buffer this client attaches.
 	// It is 1 unless `--scale` says otherwise, and `--fractional-scale` makes the
@@ -483,6 +499,35 @@ static bool parse_size(const char *value, int *width, int *height) {
 	*width = (int)w;
 	*height = (int)h;
 	return true;
+}
+
+/* X,Y,WxH, the way wlroots' wlr_box and a client's geometry read it */
+static bool parse_box(const char *value, struct rect *rect) {
+	char copy[128];
+	size_t length = strlen(value);
+	if (length == 0 || length >= sizeof(copy)) {
+		return false;
+	}
+	memcpy(copy, value, length + 1);
+
+	char *x_end = strchr(copy, ',');
+	if (x_end == NULL) {
+		return false;
+	}
+	*x_end = '\0';
+	char *y_end = strchr(x_end + 1, ',');
+	if (y_end == NULL) {
+		return false;
+	}
+	*y_end = '\0';
+	if (sscanf(copy, "%d", &rect->x) != 1 ||
+			sscanf(x_end + 1, "%d", &rect->y) != 1) {
+		return false;
+	}
+	if (!parse_size(y_end + 1, &rect->width, &rect->height)) {
+		return false;
+	}
+	return rect->width > 0 && rect->height > 0;
 }
 
 /* X,Y,W,H. Zero is allowed for the width or the height: an empty region is how a
@@ -951,6 +996,12 @@ int main(int argc, char **argv) {
 				fprintf(stderr, "test-toplevel: --popup-size wants WxH\n");
 				return 1;
 			}
+		} else if (strcmp(argv[i], "--geometry") == 0 && i + 1 < argc) {
+			if (!parse_box(argv[++i], &client.geometry)) {
+				fprintf(stderr, "test-toplevel: --geometry wants X,Y,WxH\n");
+				return 1;
+			}
+			client.has_geometry = true;
 		} else if (strcmp(argv[i], "--subsurface") == 0 && i + 1 < argc) {
 			if (!parse_subsurface(argv[++i], &client.sub_width,
 					&client.sub_height, &client.sub_x, &client.sub_y,
@@ -967,7 +1018,7 @@ int main(int argc, char **argv) {
 				" [--popup-size WxH]] [--layer-shell [--anchor EDGE]"
 				" [--margin N] [--layer L]]"
 				" [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]"
-				" [--subsurface WxH@X,Y:RRGGBB[AA]]"
+				" [--subsurface WxH@X,Y:RRGGBB[AA]] [--geometry X,Y,WxH]"
 				" [--scale N] [--fractional-scale]\n", argv[0]);
 			return 1;
 		}
@@ -1004,8 +1055,16 @@ int main(int argc, char **argv) {
 		wl_subsurface_set_position(client.subsurface, client.sub_x,
 			client.sub_y);
 		// Desynchronized, like a video overlay: its commits are its own and the
-		// parent's frames do not wait for them
-		wl_subsurface_set_desync(client.subsurface);
+		// parent's frames do not wait for them.
+		//
+		// A subsurface that is part of the window's box is the other way round —
+		// a title bar is drawn with its window, and the window geometry has to be
+		// inside the surface extents of the commit that maps it, which only the
+		// synchronized state gives (`--geometry` is how a scenario says the
+		// subsurface is the window's frame)
+		if (!client.has_geometry) {
+			wl_subsurface_set_desync(client.subsurface);
+		}
 	}
 	if (client.wants_fractional_scale) {
 		if (client.fractional_manager == NULL) {
@@ -1074,14 +1133,24 @@ int main(int argc, char **argv) {
 			return 1;
 		}
 	}
-	if (!draw(&client)) {
-		fprintf(stderr, "test-toplevel: cannot create the buffer\n");
-		return 1;
+	if (client.has_geometry && !client.use_layer_shell) {
+		// Before the buffer that maps the window: the geometry travels with the
+		// commit that first draws it, as a toolkit sends it
+		xdg_surface_set_window_geometry(client.xdg_surface, client.geometry.x,
+			client.geometry.y, client.geometry.width, client.geometry.height);
 	}
+	// The subsurface before the window: a synchronized subsurface's state is
+	// applied by the parent's commit, and the window geometry is checked against
+	// the surface extents of that same commit — a title bar committed after the
+	// window would be left out of the box, and the box clipped to the buffer
 	if (client.has_subsurface && !draw_solid(&client, client.sub_surface,
 			client.sub_width, client.sub_height, client.sub_color,
 			client.sub_has_alpha)) {
 		fprintf(stderr, "test-toplevel: cannot create the subsurface's buffer\n");
+		return 1;
+	}
+	if (!draw(&client)) {
+		fprintf(stderr, "test-toplevel: cannot create the buffer\n");
 		return 1;
 	}
 	client.mapped = true;

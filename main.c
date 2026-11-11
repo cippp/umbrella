@@ -157,9 +157,10 @@ struct client {
 	// `--wm` placed it once, and a client that unmaps and maps again keeps its
 	// place instead of cascading further
 	bool placed;
-	// The surface size the decorations were built for: a client that resizes has
-	// them rebuilt, or the border is left around the size it first had
-	int effect_width, effect_height;
+	// The window box the decorations were built for: a client that resizes (or
+	// moves its own frame) has them rebuilt, or the border is left around a box
+	// the window has outgrown
+	struct wlr_box effect_box;
 	// For signal_client: the test client changes its buffer on SIGUSR1, which
 	// is how a scenario changes the content without depending on time
 	pid_t pid;
@@ -243,8 +244,11 @@ struct wm {
 	bool wm_mode;
 	struct wlr_cursor *cursor;
 	struct wlr_xcursor_manager *cursor_mgr;
-	// The window the pointer is over, for the focus a click gives, 0 for none
+	// The window the pointer is over, for the focus a click gives, 0 for none,
+	// and whether the point was over one of its surfaces rather than over a
+	// decoration (a border, a shadow): over a surface the client gets the events
 	int pointer_client;
+	bool pointer_on_surface;
 	struct wl_list keyboards; // struct keyboard.link
 	struct wl_listener new_input;
 	bool new_input_added;
@@ -977,11 +981,38 @@ static void notify_preferred_scale(struct wm *wm, struct wlr_surface *surface) {
 	wlr_fractional_scale_v1_notify_scale(surface, output->wlr_output->scale);
 }
 
+/* The box a window occupies, in the surface's own coordinates.
+ *
+ * It is the xdg window geometry, not the surface: a client that draws its own
+ * frame (there is no xdg-decoration here, so every client does) puts the title
+ * bar and the frame in subsurfaces that hang outside the toplevel's buffer, and
+ * says so with a window geometry larger than the surface and starting above it.
+ * foot, for one, commits 700x462 and declares (0, -26, 700, 488). The frame
+ * around the *surface* is then a frame around three quarters of the window: the
+ * title bar sticks out at the top and the client's own bottom bar at the
+ * bottom. wlroots keeps this intersection for us (update_geometry() in
+ * types/xdg_shell/wlr_xdg_surface.c), and it falls back to the surface extents
+ * for a client that never sets a geometry — which is every test client. */
+static struct wlr_box client_box(struct client *client) {
+	struct wlr_xdg_surface *xdg = client->toplevel->base;
+	if (!wlr_box_empty(&xdg->geometry)) {
+		return xdg->geometry;
+	}
+	struct wlr_surface *surface = xdg->surface;
+	return (struct wlr_box){ .width = surface->current.width,
+		.height = surface->current.height };
+}
+
 static void client_apply_effects(struct client *client) {
 	struct wm *wm = client->wm;
 	struct wlr_surface *surface = client->toplevel->base->surface;
-	int width = surface->current.width;
-	int height = surface->current.height;
+	// The group is where the window box starts, not the surface: the scene puts
+	// the surface's own tree at (-geometry.x, -geometry.y) (see
+	// scene_xdg_surface_update_position() in types/scene/xdg_shell.c), so a node
+	// at (0,0) in the group is the window's top-left, title bar included
+	struct wlr_box box = client_box(client);
+	int width = box.width;
+	int height = box.height;
 
 	client_clear_effects(client);
 	if (width <= 0 || height <= 0) {
@@ -1067,7 +1098,7 @@ static void client_apply_effects(struct client *client) {
 		}
 	} else if (border > 0) {
 		const int strips[4][4] = {
-			// x, y, width, height, relative to the window
+			// x, y, width, height, relative to the window box
 			{-border, -border, width + 2 * border, border},
 			{-border, height, width + 2 * border, border},
 			{-border, 0, border, height},
@@ -1089,8 +1120,7 @@ static void client_apply_effects(struct client *client) {
 
 	// The window is created before the effects, so it has to stay on top
 	wlr_scene_node_raise_to_top(&client->scene_tree->node);
-	client->effect_width = width;
-	client->effect_height = height;
+	client->effect_box = box;
 }
 
 /* Defined with the `--wm` code below: only that mode places a window. */
@@ -1308,13 +1338,13 @@ static void handle_client_commit(struct wl_listener *listener, void *data) {
 	if (client->mapped) {
 		struct wlr_surface *surface = client->toplevel->base->surface;
 		bool has_effect = wlr_ext_background_effect_v1_get_surface_state(
-			surface) != NULL;
-		// A client that resizes (a terminal draws its own title bar, and a
+			surface) != NULL;		// A client that resizes (a terminal draws its own title bar, and a
 		// tiled one is configured) needs its decorations cut again for the new
-		// size: the border sized for the first buffer is a frame around a window
-		// that outgrew it
-		bool resized = client->effect_width != surface->current.width ||
-			client->effect_height != surface->current.height;
+		// box: the border sized for the first one is a frame around a window that
+		// outgrew it. The box follows the window geometry, so a client that moves
+		// its own title bar counts as a change too
+		struct wlr_box box = client_box(client);
+		bool resized = !wlr_box_equal(&client->effect_box, &box);
 		if (has_effect != client->has_effect_object || resized) {
 			client->has_effect_object = has_effect;
 			client_apply_effects(client);
@@ -3388,8 +3418,15 @@ static struct client *client_at(struct wm *wm, double lx, double ly,
 		if (!wlr_scene_node_coords(&client->group->node, &gx, &gy)) {
 			return NULL;
 		}
+		// The group starts at the window's box, and the surface inside it may
+		// start somewhere else: the scene puts a client's surface tree at
+		// (-geometry.x, -geometry.y) so that the box is the window's frame. The
+		// point has to come back to the surface's own coordinates, or a client
+		// that draws its title bar above its buffer gets every pointer event a
+		// title bar too low — and a click at the bottom lands outside it
+		struct wlr_box box = client_box(client);
 		*surface = wlr_xdg_surface_surface_at(client->toplevel->base,
-			lx - gx, ly - gy, sx, sy);
+			lx - gx + box.x, ly - gy + box.y, sx, sy);
 		return client;
 	}
 	return NULL;
@@ -3404,6 +3441,7 @@ static void process_cursor_motion_at(struct wm *wm, double lx, double ly,
 	struct wlr_surface *surface = NULL;
 	struct client *client = client_at(wm, lx, ly, &surface, &sx, &sy);
 	wm->pointer_client = client != NULL ? client->id : 0;
+	wm->pointer_on_surface = surface != NULL;
 
 	if (surface == NULL) {
 		wlr_seat_pointer_clear_focus(wm->seat);
@@ -3658,6 +3696,8 @@ static bool wm_input_init(struct wm *wm) {
 /* Floating, cascaded, wrapped inside the output: this compositor does not tile.
  * dwl's arrange() is what the new WM ports next (docs/new-wm.md), and until then
  * a window keeps the size it asked for and lands 40 px off the one before it. */
+
+
 static void place_client(struct wm *wm, struct client *client) {
 	struct wlr_box box;
 	wlr_output_layout_get_box(wm->output_layout, NULL, &box);
@@ -3694,7 +3734,11 @@ static void cmd_pointer(struct control *control, int argc, char **argv,
 		pointer_button(wm, 0, button, WL_POINTER_BUTTON_STATE_PRESSED);
 		pointer_button(wm, 0, button, WL_POINTER_BUTTON_STATE_RELEASED);
 	}
-	control_reply(control, "OK pointer %d\n", wm->pointer_client);
+	// The surface, not the window: a point over the border is a window to click
+	// on and a point no client hears about, and a scenario that only sees the
+	// window id cannot tell the two apart
+	control_reply(control, "OK pointer %d surface %d\n", wm->pointer_client,
+		wm->pointer_on_surface ? 1 : 0);
 }
 
 int main(int argc, char **argv) {
