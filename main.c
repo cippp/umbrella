@@ -1015,14 +1015,55 @@ static struct wlr_box client_box(struct client *client) {
 		.height = surface->current.height };
 }
 
+/* The area the frame goes around: everything the client paints, not only the box
+ * it calls its window.
+ *
+ * A client-side decoration is a title bar in subsurfaces (foot puts them above
+ * its surface, outside the window) or a shadow drawn in the surface around the
+ * window (GTK does that, and rounds the window's corners as well). The frame
+ * around the *box* then lands inside the client's own frame: over the title bar,
+ * or inside the shadow where the client's rounded corner leaves a wedge of
+ * wallpaper between the arc and our square corner. Around the extents the frame
+ * touches none of that — the title bar is outside it, and the wedge is filled by
+ * the client's own shadow, so the rounded corner reads as deliberate.
+ *
+ * The coordinates are the group's, which start at the box: the extents are in
+ * surface coordinates, and the surface tree sits at (-geometry.x, -geometry.y)
+ * (scene_xdg_surface_update_position()). */
+static struct wlr_box client_frame_box(struct client *client) {
+	struct wlr_xdg_surface *xdg = client->toplevel->base;
+	struct wlr_box frame = client_box(client);
+	frame.x = 0;
+	frame.y = 0;
+
+	struct wlr_box extents;
+	wlr_surface_get_extents(xdg->surface, &extents);
+	if (wlr_box_empty(&extents)) {
+		return frame;
+	}
+	extents.x -= xdg->geometry.x;
+	extents.y -= xdg->geometry.y;
+
+	int left = frame.x < extents.x ? frame.x : extents.x;
+	int top = frame.y < extents.y ? frame.y : extents.y;
+	int right = frame.x + frame.width > extents.x + extents.width
+		? frame.x + frame.width : extents.x + extents.width;
+	int bottom = frame.y + frame.height > extents.y + extents.height
+		? frame.y + frame.height : extents.y + extents.height;
+	return (struct wlr_box){ .x = left, .y = top, .width = right - left,
+		.height = bottom - top };
+}
+
 static void client_apply_effects(struct client *client) {
 	struct wm *wm = client->wm;
 	struct wlr_surface *surface = client->toplevel->base->surface;
 	// The group is where the window box starts, not the surface: the scene puts
 	// the surface's own tree at (-geometry.x, -geometry.y) (see
 	// scene_xdg_surface_update_position() in types/scene/xdg_shell.c), so a node
-	// at (0,0) in the group is the window's top-left, title bar included
-	struct wlr_box box = client_box(client);
+	// at (0,0) in the group is the window's top-left, title bar included. The
+	// frame may reach outside that box, which is why every node below is placed
+	// at the frame's own corner.
+	struct wlr_box box = client_frame_box(client);
 	int width = box.width;
 	int height = box.height;
 
@@ -1057,7 +1098,8 @@ static void client_apply_effects(struct client *client) {
 				});
 			// It belongs to the window's group, behind everything else in it
 			wlr_scene_node_reparent(&client->shadow->node, client->group);
-			wlr_scene_node_set_position(&client->shadow->node, -sigma, -sigma);
+			wlr_scene_node_set_position(&client->shadow->node,
+				box.x - sigma, box.y - sigma);
 		}
 	}
 
@@ -1072,6 +1114,9 @@ static void client_apply_effects(struct client *client) {
 			!= NULL;
 		if (!has_effect) {
 			client->blur = wlr_scene_blur_create(client->group, width, height);
+			if (client->blur != NULL) {
+				wlr_scene_node_set_position(&client->blur->node, box.x, box.y);
+			}
 		}
 		if (client->blur != NULL) {
 			// Below the shadow, as in dwl: a blur that sampled the shadow would
@@ -1099,7 +1144,8 @@ static void client_apply_effects(struct client *client) {
 		struct wlr_scene_rect *ring = wlr_scene_rect_create(client->group,
 			width + 2 * border, height + 2 * border, border_color);
 		if (ring != NULL) {
-			wlr_scene_node_set_position(&ring->node, -border, -border);
+			wlr_scene_node_set_position(&ring->node,
+				box.x - border, box.y - border);
 			wlr_scene_rect_set_corner_radii(ring,
 				corner_radii_grow(wm->corner_radii, border));
 			wlr_scene_rect_set_clipped_region(ring, (struct clipped_region) {
@@ -1122,7 +1168,8 @@ static void client_apply_effects(struct client *client) {
 			if (strip == NULL) {
 				continue;
 			}
-			wlr_scene_node_set_position(&strip->node, strips[i][0], strips[i][1]);
+			wlr_scene_node_set_position(&strip->node, box.x + strips[i][0],
+				box.y + strips[i][1]);
 			client->border[client->border_count++] = strip;
 		}
 	}
@@ -1356,7 +1403,7 @@ static void handle_client_commit(struct wl_listener *listener, void *data) {
 		// box: the border sized for the first one is a frame around a window that
 		// outgrew it. The box follows the window geometry, so a client that moves
 		// its own title bar counts as a change too
-		struct wlr_box box = client_box(client);
+		struct wlr_box box = client_frame_box(client);
 		bool resized = !wlr_box_equal(&client->effect_box, &box);
 		if (has_effect != client->has_effect_object || resized) {
 			client->has_effect_object = has_effect;
