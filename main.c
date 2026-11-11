@@ -864,6 +864,18 @@ static void add_output(struct wm *wm, struct wlr_output *wlr_output) {
 	struct wlr_output_state state;
 	wlr_output_state_init(&state);
 	wlr_output_state_set_enabled(&state, true);
+	// A mode with no refresh rate is a mode a client cannot turn into a frame
+	// interval: GTK4 computes a second in picoseconds over the refresh rate in
+	// mHz and, handed a zero, dies on the division (SIGFPE, which is how ghostty
+	// went away right after mapping). A nested output takes its mode from the
+	// compositor above and that one may well report no refresh at all, so the
+	// rate is set here rather than trusted from it — 60 Hz is wlroots' own
+	// fallback, and clients see a mode they can use.
+	if (wlr_output->refresh == 0 && wlr_output->width > 0 &&
+			wlr_output->height > 0) {
+		wlr_output_state_set_custom_mode(&state, wlr_output->width,
+			wlr_output->height, 60000);
+	}
 	if (!wlr_output_commit_state(wlr_output, &state)) {
 		wlr_log(WLR_ERROR, "fx-test: cannot enable the output");
 	}
