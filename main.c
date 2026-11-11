@@ -124,6 +124,11 @@ struct wm;
  * used it, so the queue cannot grow while the numbers are being taken. */
 #define PERF_TIMERS 4
 
+/* How many workspaces there are, 1-based: the digits on the keyboard, as dwl's
+ * tags 1..9 are. They all exist from the start — an empty one is an empty
+ * screen — so switching never has to create anything */
+#define WORKSPACES 9
+
 struct perf_timer {
 	struct wlr_scene_timer timer;
 	// The frame this timer measured is on the GPU, waiting to be read
@@ -165,6 +170,10 @@ struct output {
 struct client {
 	struct wm *wm;
 	int id;
+	// The workspace it is on, 1-based. A window belongs to exactly one: switching
+	// is showing another set of windows, not filtering one — which is the whole
+	// difference from dwl's tags, where a window can be on several at once
+	int workspace;
 	// `--wm` placed it once, and a client that unmaps and maps again keeps its
 	// place instead of cascading further
 	bool placed;
@@ -312,7 +321,13 @@ struct wm {
 	double pointer_x, pointer_y;
 	// Super held, from the keyboard's modifiers: a drag needs it, and the device
 	// path reads it from the same place a keybinding does
+	// The workspace on screen, 1-based; the digit keys switch it
+	int workspace;
 	bool super_held;
+	// Shift, as the modifier state reports it: it tells switch-workspace from
+	// move-window-to-workspace, and a scenario's `key shift+2` sets it for the
+	// one call the way `super` does for a press
+	bool shift_held;
 	struct wl_listener new_input;
 	bool new_input_added;
 	struct wl_listener cursor_motion;
@@ -1052,15 +1067,39 @@ static void client_apply_focus(struct client *client) {
 /* Defined with the input code below; a test compositor has no keyboard to tell. */
 static void seat_set_focus_keyboard(struct wm *wm, struct client *client);
 
+/* What the scene is drawing, and therefore what can be focused, clicked, laid
+ * out or swapped with: the window is mapped and it is on the workspace that is
+ * on screen. Every decision about a window goes through this, so a hidden
+ * workspace needs no second list of windows — it is the same one, filtered. */
+static bool client_visible(struct wm *wm, struct client *client) {
+	return client->mapped && client->workspace == wm->workspace;
+}
+
+/* The window that takes the focus when a workspace comes on screen: the one in
+ * it that was used most recently, as dwl takes the head of the stack. */
+static int workspace_top(struct wm *wm) {
+	struct client *client;
+	wl_list_for_each(client, &wm->focus_order, focus_link) {
+		if (client_visible(wm, client)) {
+			return client->id;
+		}
+	}
+	return 0;
+}
+
 static void wm_set_focus(struct wm *wm, int id) {
-	wm->focused = id;
 	struct client *client;
 	struct client *focused = NULL;
 	wl_list_for_each(client, &wm->clients, link) {
-		client_apply_focus(client);
-		if (client->id == id) {
+		if (client->id == id && client_visible(wm, client)) {
 			focused = client;
 		}
+	}
+	// A window on another workspace cannot take the focus: nothing of it is on
+	// screen, and the keyboard would be typing into a surface nobody can see
+	wm->focused = focused != NULL ? id : 0;
+	wl_list_for_each(client, &wm->clients, link) {
+		client_apply_focus(client);
 	}
 	if (focused != NULL) {
 		// The head of the focus order is the window in use: it is the one that
@@ -1296,6 +1335,10 @@ static void toggle_floating(struct wm *wm);
 
 static void handle_client_map(struct wl_listener *listener, void *data) {
 	struct client *client = wl_container_of(listener, client, map);
+	// A window that maps belongs to the workspace on screen: there is no other
+	// way to get it where you can see it, and a client that unmaps and maps
+	// again comes back to the one you are looking at
+	client->workspace = client->wm->workspace;
 	// A buffer is what gives the surface a size, and the effects are sized from it
 	wlr_log(WLR_DEBUG, "fx-test: client %d mapped (%dx%d)", client->id,
 		client->toplevel->base->surface->current.width,
@@ -1677,7 +1720,7 @@ static void handle_client_destroy(struct wl_listener *listener, void *data) {
 	struct client *successor = NULL;
 	struct client *other;
 	wl_list_for_each(other, &wm->focus_order, focus_link) {
-		if (other != client) {
+		if (other != client && client_visible(wm, other)) {
 			successor = other;
 			break;
 		}
@@ -4038,23 +4081,68 @@ static void handle_cursor_frame(struct wl_listener *listener, void *data) {
  * user came from, and pressing the key again goes back: the order is walked, not
  * cycled through, because a walk over every window needs the key's release and
  * this compositor's keybinding layer does not see it yet. */
+/* Super+<n>: show that workspace. The windows of the one on screen stop being
+ * drawn, the ones of the new one start, and the focus goes to the window there
+ * that was used most recently — or to nobody on an empty workspace. */
+static void workspace_switch(struct wm *wm, int index) {
+	if (index < 1 || index > WORKSPACES || index == wm->workspace) {
+		return;
+	}
+	struct client *client;
+	wl_list_for_each(client, &wm->clients, link) {
+		wlr_scene_node_set_enabled(&client->group->node,
+			client->mapped && client->workspace == index);
+	}
+	wm->workspace = index;
+	wm_set_focus(wm, workspace_top(wm));
+	// The windows that just came on screen are laid out now: the others' boxes
+	// say nothing about theirs
+	arrange(wm);
+}
+
+/* Super+Shift+<n>: send the focused window there. It leaves this workspace
+ * entirely, so if it had the focus, the focus stays here with what is left. */
+static void workspace_move(struct wm *wm, struct client *client, int index) {
+	if (client == NULL || index < 1 || index > WORKSPACES
+			|| index == client->workspace) {
+		return;
+	}
+	bool was_focused = wm->focused == client->id;
+	client->workspace = index;
+	if (index != wm->workspace) {
+		wlr_scene_node_set_enabled(&client->group->node, false);
+	}
+	if (was_focused) {
+		wm_set_focus(wm, workspace_top(wm));
+	}
+	arrange(wm);
+}
+
 static void focus_last(struct wm *wm) {
-	if (wl_list_empty(&wm->focus_order)) {
-		return;
+	// The window used before this one, among the ones that are on screen: a
+	// workspace's windows swap with each other and never with a hidden one
+	struct client *client;
+	wl_list_for_each(client, &wm->focus_order, focus_link) {
+		if (client->id != wm->focused && client_visible(wm, client)) {
+			wm_set_focus(wm, client->id);
+			return;
+		}
 	}
-	struct client *head = wl_container_of(wm->focus_order.next, head, focus_link);
-	if (head->id != wm->focused || head->focus_link.next == &wm->focus_order) {
-		// Nothing has the focus, or there is nothing else to swap with
-		return;
-	}
-	struct client *last = wl_container_of(head->focus_link.next, last,
-		focus_link);
-	wm_set_focus(wm, last->id);
 }
 
 /* Super, as on every other compositor of this family: the keys shadowed here are
  * not sent to the client, and everything else is. */
-static bool handle_keybinding(struct wm *wm, xkb_keysym_t sym) {
+static bool handle_keybinding(struct wm *wm, xkb_keysym_t sym, bool shift) {
+	if (sym >= XKB_KEY_1 && sym <= XKB_KEY_9) {
+		int index = (int)(sym - XKB_KEY_1) + 1;
+		if (shift) {
+			// The focused window, which is the one the WM acts on everywhere else
+			workspace_move(wm, find_client(wm, wm->focused), index);
+		} else {
+			workspace_switch(wm, index);
+		}
+		return true;
+	}
 	switch (sym) {
 	case XKB_KEY_Escape:
 		wl_display_terminate(wm->display);
@@ -4087,28 +4175,41 @@ static void cmd_key(struct control *control, int argc, char **argv, void *data) 
 		control_reply_err(control, argv[0], "usage: key <name>");
 		return;
 	}
-	static const struct {
-		const char *name;
-		xkb_keysym_t sym;
-	} keys[] = {
-		{ "tab", XKB_KEY_Tab },
-		{ "escape", XKB_KEY_Escape },
-		{ "q", XKB_KEY_q },
-		{ "f", XKB_KEY_f },
-	};
-	for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-		if (strcmp(argv[1], keys[i].name) != 0) {
-			continue;
+	// `shift+2` is Super+Shift+2, and a digit is a workspace, as on the keyboard
+	bool shift = false;
+	const char *name = argv[1];
+	if (strncmp(name, "shift+", 6) == 0) {
+		shift = true;
+		name += 6;
+	}
+	xkb_keysym_t sym = 0;
+	if (name[0] >= '1' && name[0] <= '9' && name[1] == '\0') {
+		sym = XKB_KEY_1 + (name[0] - '1');
+	} else {
+		static const struct {
+			const char *name;
+			xkb_keysym_t sym;
+		} keys[] = {
+			{ "tab", XKB_KEY_Tab },
+			{ "escape", XKB_KEY_Escape },
+			{ "q", XKB_KEY_q },
+			{ "f", XKB_KEY_f },
+		};
+		for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+			if (strcmp(name, keys[i].name) == 0) {
+				sym = keys[i].sym;
+			}
 		}
-		if (!handle_keybinding(wm, keys[i].sym)) {
-			control_reply_err(control, argv[0], "%s is not handled",
-				keys[i].name);
-			return;
-		}
-		control_reply_ok(control, argv[0]);
+	}
+	if (sym == 0) {
+		control_reply_err(control, argv[0], "unknown key %s", argv[1]);
 		return;
 	}
-	control_reply_err(control, argv[0], "unknown key %s", argv[1]);
+	if (!handle_keybinding(wm, sym, shift)) {
+		control_reply_err(control, argv[0], "%s is not handled", argv[1]);
+		return;
+	}
+	control_reply_ok(control, argv[0]);
 }
 
 static void handle_keyboard_modifiers(struct wl_listener *listener,
@@ -4118,6 +4219,8 @@ static void handle_keyboard_modifiers(struct wl_listener *listener,
 	// through the same press handler a scenario drives
 	keyboard->wm->super_held =
 		(keyboard->wlr_keyboard->modifiers.depressed & WLR_MODIFIER_LOGO) != 0;
+	keyboard->wm->shift_held =
+		(keyboard->wlr_keyboard->modifiers.depressed & WLR_MODIFIER_SHIFT) != 0;
 	wlr_seat_set_keyboard(keyboard->wm->seat, keyboard->wlr_keyboard);
 	wlr_seat_keyboard_notify_modifiers(keyboard->wm->seat,
 		&keyboard->wlr_keyboard->modifiers);
@@ -4141,7 +4244,7 @@ static void handle_keyboard_key(struct wl_listener *listener, void *data) {
 	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED &&
 			(wlr_keyboard_get_modifiers(wlr_keyboard) & WLR_MODIFIER_LOGO)) {
 		for (int i = 0; i < nsyms; i++) {
-			handled = handle_keybinding(wm, syms[i]) || handled;
+			handled = handle_keybinding(wm, syms[i], wm->shift_held) || handled;
 		}
 	}
 	if (!handled) {
@@ -4320,7 +4423,7 @@ static void arrange_output(struct wm *wm, struct output *output) {
 	struct client *client;
 	int count = 0;
 	wl_list_for_each(client, &wm->clients, link) {
-		if (client->mapped && !client->floating
+		if (client_visible(wm, client) && !client->floating
 				&& output_of_client(wm, client) == output) {
 			count++;
 		}
@@ -4394,6 +4497,31 @@ static void arrange_output(struct wm *wm, struct output *output) {
  * column and the stack, and between two stacked rows. A single window has no
  * gap — there is nothing on the other side of it — and a floating window is not
  * in the layout at all. */
+/* workspace [n]: which one is on screen, or show that one. A window belongs to
+ * exactly one, so this shows another set of windows instead of filtering one. */
+static void cmd_workspace(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc == 1) {
+		control_reply(control, "workspace %d\n", wm->workspace);
+		control_reply_ok(control, argv[0]);
+		return;
+	}
+	if (argc != 2) {
+		control_reply_err(control, argv[0], "usage: %s [n]", argv[0]);
+		return;
+	}
+	int index = atoi(argv[1]);
+	if (index < 1 || index > WORKSPACES) {
+		control_reply_err(control, argv[0], "there are %d workspaces",
+			WORKSPACES);
+		return;
+	}
+	workspace_switch(wm, index);
+	control_reply_ok(control, argv[0]);
+}
+
 static void cmd_gaps(struct control *control, int argc, char **argv, void *data) {
 	struct wm *wm = data;
 
@@ -4560,6 +4688,9 @@ int main(int argc, char **argv) {
 	wm.wallpaper = (struct wallpaper){ .cell = 0, .a = 0x00ff00, .b = 0xffffff };
 	wm.wallpaper_set = true;
 	wm.border_width = BORDER_WIDTH;
+	// The workspace that is on screen when it starts, and the only one anything
+	// is on until a keybinding moves a window
+	wm.workspace = 1;
 
 	wm.display = wl_display_create();
 	if (wm.display == NULL) {
@@ -4770,6 +4901,7 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "move", cmd_move, &wm);
 	control_add_command(wm.control, "layout", cmd_layout, &wm);
 	control_add_command(wm.control, "animations", cmd_animations, &wm);
+	control_add_command(wm.control, "workspace", cmd_workspace, &wm);
 	control_add_command(wm.control, "gaps", cmd_gaps, &wm);
 	control_add_command(wm.control, "card", cmd_card, &wm);
 	control_add_command(wm.control, "card_clear", cmd_card_clear, &wm);
