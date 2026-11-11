@@ -224,7 +224,12 @@ struct client {
 	struct wl_listener initial_commit;
 	bool initial_commit_added;
 
-	struct wl_list link; // wm.clients
+	struct wl_list link; // wm.clients, the tiling order
+	// The order the windows were last used in, newest first: what says who takes
+	// the master column when the master goes away. Kept apart from the tiling
+	// order on purpose — focusing a window does not re-tile the layout, as in
+	// dwl, where `m->clients` and the focus stack are two lists
+	struct wl_list focus_link; // wm.focus_order
 };
 
 /* The output membership of one card buffer, as the scene reports it. A client
@@ -302,6 +307,9 @@ struct wm {
 	struct wlr_scene_tree *layer_trees[ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY + 1];
 	struct wl_list layer_surfaces; // struct layer_surface.link
 	struct wl_list clients;
+	// The focus order: every window in the order it was last focused, the head
+	// being the one that has the focus now
+	struct wl_list focus_order;
 	int next_client_id;
 	// The client id that has the focus, 0 for none
 	int focused;
@@ -1013,6 +1021,12 @@ static void wm_set_focus(struct wm *wm, int id) {
 			focused = client;
 		}
 	}
+	if (focused != NULL) {
+		// The head of the focus order is the window in use: it is the one that
+		// takes the master column if the master is closed
+		wl_list_remove(&focused->focus_link);
+		wl_list_insert(&wm->focus_order, &focused->focus_link);
+	}
 	if (wm->wm_mode) {
 		seat_set_focus_keyboard(wm, focused);
 	}
@@ -1603,7 +1617,27 @@ static void handle_client_destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&client->map.link);
 	wl_list_remove(&client->commit.link);
 	wl_list_remove(&client->destroy.link);
+
+	// Who takes over: the window that had the focus before this one is the head
+	// of the focus order once the dead one is out of it, and it is what moves
+	// into the master column when the master is the window that went away
+	struct wm *wm = client->wm;
+	struct client *successor = NULL;
+	struct client *other;
+	wl_list_for_each(other, &wm->focus_order, focus_link) {
+		if (other != client) {
+			successor = other;
+			break;
+		}
+	}
+	bool was_master = wm->clients.next == &client->link;
+
+	wl_list_remove(&client->focus_link);
 	wl_list_remove(&client->link);
+	if (was_master && successor != NULL) {
+		wl_list_remove(&successor->link);
+		wl_list_insert(&wm->clients, &successor->link);
+	}
 	if (client->arrange_pending) {
 		// Nothing will ack that configure now; the command cannot wait for it
 		client->arrange_pending = false;
@@ -1625,9 +1659,11 @@ static void handle_client_destroy(struct wl_listener *listener, void *data) {
 	if (client->wm->commit_wait == client->id) {
 		client->wm->commit_wait = 0;
 	}
-	if (client->wm->focused == client->id) {
-		// Nothing has the focus until something else asks for it
-		wm_set_focus(client->wm, 0);
+	if (wm->focused == client->id) {
+		// The focus goes to the window that had it before this one — the same
+		// window that just moved into the master column — and to nobody when
+		// there is nothing left
+		wm_set_focus(wm, successor != NULL ? successor->id : 0);
 	}
 	if (client->wm->card_client == client->id) {
 		// A card of a window that is gone has nothing left to stand for
@@ -1693,6 +1729,7 @@ static void handle_new_toplevel(struct wl_listener *listener, void *data) {
 		&client->initial_commit);
 	client->initial_commit_added = true;
 	wl_list_insert(&wm->clients, &client->link);
+	wl_list_insert(&wm->focus_order, &client->focus_link);
 
 	// Before the client's first commit, so its first buffer is already the size
 	// the preferred scale asks for
@@ -4120,6 +4157,7 @@ int main(int argc, char **argv) {
 	wm.wm_mode = wm_mode;
 	wl_list_init(&wm.outputs);
 	wl_list_init(&wm.clients);
+	wl_list_init(&wm.focus_order);
 	wl_list_init(&wm.keyboards);
 	wl_list_init(&wm.layer_surfaces);
 	wl_list_init(&wm.popup_watches);

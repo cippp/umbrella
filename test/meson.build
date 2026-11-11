@@ -38,7 +38,7 @@ test(
 # same steps; it starts a compositor per renderer because its bands are measured
 # on each.
 python3 = find_program('python3', native: true)
-foreach scenario : ['focus', 'pointer_focus', 'window_geometry', 'client_dies', 'ssd', 'tiling', 'tile_client_dies', 'shadow_falloff', 'damage_on_move', 'corner_radius', 'corner_radius_rotated', 'surface_change', 'damage_blur', 'popup_blur', 'multi_output', 'blur_resample', 'wallpaper_cache', 'blur_cache_backdrop', 'blur_cache_ab', 'blur_parity', 'alpha_bleed', 'alpha_stage', 'effects_off', 'open_animation', 'close_animation', 'layer_shell_blur', 'layer_shell_notification', 'ext_background_effect_region', 'ext_background_effect_empty', 'ext_background_effect_clip', 'ext_background_effect_layer', 'ext_background_effect_backdrop', 'ext_background_effect_scale', 'perf_renderer_cost', 'card_at_scale_one', 'card_subsurfaces', 'card_live', 'card_move', 'card_clip', 'card_outputs']
+foreach scenario : ['focus', 'pointer_focus', 'window_geometry', 'client_dies', 'ssd', 'tiling', 'tile_client_dies', 'focus_order', 'shadow_falloff', 'damage_on_move', 'corner_radius', 'corner_radius_rotated', 'surface_change', 'damage_blur', 'popup_blur', 'multi_output', 'blur_resample', 'wallpaper_cache', 'blur_cache_backdrop', 'blur_cache_ab', 'blur_parity', 'alpha_bleed', 'alpha_stage', 'effects_off', 'open_animation', 'close_animation', 'layer_shell_blur', 'layer_shell_notification', 'ext_background_effect_region', 'ext_background_effect_empty', 'ext_background_effect_clip', 'ext_background_effect_layer', 'ext_background_effect_backdrop', 'ext_background_effect_scale', 'perf_renderer_cost', 'card_at_scale_one', 'card_subsurfaces', 'card_live', 'card_move', 'card_clip', 'card_outputs']
 	test(
 		scenario,
 		python3,
