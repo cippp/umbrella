@@ -24,6 +24,8 @@
  */
 #include <errno.h>
 #include <inttypes.h>
+// BTN_LEFT and BTN_RIGHT, the two buttons the mouse bindings use
+#include <linux/input-event-codes.h>
 #include <xkbcommon/xkbcommon.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -254,6 +256,15 @@ struct card_track {
 	char names[128];
 };
 
+/* The drag in progress, Super and a mouse button (dwl's mousebind: MODKEY+left
+ * moves, MODKEY+right resizes): the window is where the grab found it, and the
+ * pointer moves it by how far it has travelled since, not to where it is. */
+enum cursor_mode {
+	CURSOR_PASSTHROUGH,
+	CURSOR_MOVE,
+	CURSOR_RESIZE,
+};
+
 /* How the windows are placed. A scenario starts in FLOAT, which is what every
  * other scenario and the fixture rely on: the size the client asked for, one
  * cascade step per window. `layout tile` switches to arrange(). */
@@ -288,6 +299,20 @@ struct wm {
 	int pointer_client;
 	bool pointer_on_surface;
 	struct wl_list keyboards; // struct keyboard.link
+	// What a Super-drag is doing, the window it grabbed and the geometry that
+	// window had when the grab began
+	enum cursor_mode cursor_mode;
+	struct client *grabbed;
+	int grab_x, grab_y;
+	struct wlr_box grab_geo;
+	// Which edges a resize moves: the ones the grab was near
+	bool grab_left, grab_top;
+	// Where the pointer is, in layout coordinates: the fixture has no cursor to
+	// ask, so the point the device (or a scenario's command) moved it to is kept
+	double pointer_x, pointer_y;
+	// Super held, from the keyboard's modifiers: a drag needs it, and the device
+	// path reads it from the same place a keybinding does
+	bool super_held;
 	struct wl_listener new_input;
 	bool new_input_added;
 	struct wl_listener cursor_motion;
@@ -398,6 +423,9 @@ struct wm {
 	// The name the request came in under, so the reply says "OK dump" to `dump`
 	// and "OK dump_framebuffer" to the harness' own name
 	char dump_command[32];
+
+	// How long a window's open animation runs when it maps, 0 for none
+	int animations_ms;
 
 	// The effects a scenario asked for, applied to every window as it maps and
 	// to the ones that are already mapped. 0 everywhere means "no effects":
@@ -1259,6 +1287,10 @@ static void client_apply_effects(struct client *client) {
 static void place_client(struct wm *wm, struct client *client);
 /* One function from (clients, outputs) to geometry, defined next to it. */
 static void arrange(struct wm *wm);
+/* The open animation, defined with the command that asks for one by hand. */
+static void client_start_animation(struct wm *wm, struct client *client,
+	bool closing, int duration_ms);
+
 /* Super+f, defined with the layout: it changes what arrange() sees. */
 static void toggle_floating(struct wm *wm);
 
@@ -1279,6 +1311,11 @@ static void handle_client_map(struct wl_listener *listener, void *data) {
 		arrange(client->wm);
 	}
 	client_apply_effects(client);
+	// A new window fades in, if the compositor was asked to animate them
+	if (client->wm->animations_ms > 0 && client->wm->animation_supported) {
+		client_start_animation(client->wm, client, false,
+			client->wm->animations_ms);
+	}
 	// A new window takes the focus, and a scenario says otherwise with `focus`
 	wm_set_focus(client->wm, client->id);
 
@@ -2649,6 +2686,84 @@ static void cmd_wait_committed(struct control *control, int argc, char **argv,
 	// Answered at the commit, by handle_client_commit()
 }
 
+/* The three steps of a drag, one command each, because a drag is a press, some
+ * motion and a release and `pointer` is all three at one point. `super` on the
+ * press puts the compositor's own drag in charge (dwl's mousebind), which is
+ * what the device path reads from the keyboard's modifiers. */
+/* Defined with the input below: `pointer` and the drag commands run the same
+ * handlers the devices do, at a point a scenario picks. */
+static void pointer_button(struct wm *wm, uint32_t time_msec, uint32_t button,
+	enum wl_pointer_button_state state);
+static void process_cursor_motion_at(struct wm *wm, double lx, double ly,
+	uint32_t time_msec);
+
+/* The two buttons that mean something to a scenario, by name: the numbers are
+ * the kernel's (272, 273) and nobody remembers those */
+static uint32_t parse_button(const char *name) {
+	if (strcmp(name, "left") == 0) {
+		return BTN_LEFT;
+	}
+	if (strcmp(name, "right") == 0) {
+		return BTN_RIGHT;
+	}
+	return (uint32_t)atoi(name);
+}
+
+static void cmd_pointer_press(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc < 4 || argc > 5) {
+		control_reply_err(control, argv[0],
+			"usage: %s <x> <y> <left|right|button> [super]" , argv[0]);
+		return;
+	}
+	int lx = atoi(argv[1]), ly = atoi(argv[2]);
+	uint32_t button = parse_button(argv[3]);
+	bool super = argc == 5 && strcmp(argv[4], "super") == 0;
+
+	if (wm->cursor != NULL) {
+		wlr_cursor_warp(wm->cursor, NULL, lx, ly);
+	}
+	process_cursor_motion_at(wm, lx, ly, 0);
+
+	bool held = wm->super_held;
+	wm->super_held = super;
+	pointer_button(wm, 0, button, WL_POINTER_BUTTON_STATE_PRESSED);
+	wm->super_held = held;
+	control_reply_ok(control, argv[0]);
+}
+
+static void cmd_pointer_motion(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 3) {
+		control_reply_err(control, argv[0], "usage: %s <x> <y>", argv[0]);
+		return;
+	}
+	int lx = atoi(argv[1]), ly = atoi(argv[2]);
+	if (wm->cursor != NULL) {
+		wlr_cursor_warp(wm->cursor, NULL, lx, ly);
+	}
+	process_cursor_motion_at(wm, lx, ly, 0);
+	control_reply_ok(control, argv[0]);
+}
+
+static void cmd_pointer_release(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 2) {
+		control_reply_err(control, argv[0],
+			"usage: %s <left|right|button>", argv[0]);
+		return;
+	}
+	pointer_button(wm, 0, parse_button(argv[1]),
+		WL_POINTER_BUTTON_STATE_RELEASED);
+	control_reply_ok(control, argv[0]);
+}
+
 /*
  * wait_popups <count>
  *
@@ -3538,6 +3653,31 @@ static void cmd_set_effects(struct control *control, int argc, char **argv,
  * frame unchanged at progress 1": a scenario that only compared captures could
  * not tell them apart.
  */
+/* The open (or close) animation of one window, the program the renderer runs on
+ * its group node. The command asks for it with a clock, and the WM asks for it
+ * when `animations` is on and a window maps. */
+static void client_start_animation(struct wm *wm, struct client *client,
+		bool closing, int duration_ms) {
+	client->animation_running = true;
+	client->animation_closing = closing;
+	client->animation_start_ms = animation_now(wm);
+	client->animation_duration_ms = duration_ms;
+
+	// One slot at a time, and the window is in the scene again: an open after a
+	// close is a window that faded out and comes back, not two fades at once.
+	wlr_scene_node_set_animation(&client->group->node, FX_SLOT_WINDOWS_IN, NULL,
+		NULL);
+	wlr_scene_node_set_animation(&client->group->node, FX_SLOT_WINDOWS_OUT, NULL,
+		NULL);
+	wlr_scene_node_set_enabled(&client->group->node, true);
+	client->mapped = true;
+
+	// The slot is set now, at progress 0, so the first frame after this is the
+	// start of the animation and not the window it will become.
+	struct fx_animation_parameters parameters = {0};
+	animation_set_slot(wm, &client->group->node, closing, &parameters);
+}
+
 static void cmd_animate(struct control *control, int argc, char **argv, void *data) {
 	struct wm *wm = data;
 
@@ -3589,25 +3729,7 @@ static void cmd_animate(struct control *control, int argc, char **argv, void *da
 		return;
 	}
 
-	client->animation_running = true;
-	client->animation_closing = closing;
-	client->animation_start_ms = animation_now(wm);
-	client->animation_duration_ms = duration_ms;
-
-	// One slot at a time, and the window is in the scene again: an open after a
-	// close is a window that faded out and comes back, not two fades at once.
-	wlr_scene_node_set_animation(&client->group->node, FX_SLOT_WINDOWS_IN, NULL,
-		NULL);
-	wlr_scene_node_set_animation(&client->group->node, FX_SLOT_WINDOWS_OUT, NULL,
-		NULL);
-	wlr_scene_node_set_enabled(&client->group->node, true);
-	client->mapped = true;
-
-	// The slot is set now, at progress 0, so the first frame after this is the
-	// start of the animation and not the window it will become.
-	struct fx_animation_parameters parameters = {0};
-	animation_set_slot(wm, &client->group->node, closing, &parameters);
-
+	client_start_animation(wm, client, closing, duration_ms);
 	control_reply_ok(control, argv[0]);
 }
 
@@ -3732,8 +3854,18 @@ static struct client *client_at(struct wm *wm, double lx, double ly,
 /* The pointer at a point in layout coordinates: the window under it, the focus
  * the seat has while it is there, and the surface it is over. The devices call
  * it with the cursor's position, `pointer` with a scenario's. */
+/* Defined with the button handler: a drag is the pointer moving, not a window
+ * moving by itself. */
+static void drag_motion(struct wm *wm, double lx, double ly);
+
 static void process_cursor_motion_at(struct wm *wm, double lx, double ly,
 		uint32_t time_msec) {
+	wm->pointer_x = lx;
+	wm->pointer_y = ly;
+	if (wm->cursor_mode != CURSOR_PASSTHROUGH) {
+		drag_motion(wm, lx, ly);
+		return;
+	}
 	double sx = 0, sy = 0;
 	struct wlr_surface *surface = NULL;
 	struct client *client = client_at(wm, lx, ly, &surface, &sx, &sy);
@@ -3757,16 +3889,112 @@ static void process_cursor_motion(struct wm *wm, uint32_t time_msec) {
 /* A button press or release from any source. The one rule here is click to
  * focus: the press goes to the window under the pointer and that window takes
  * the focus, its own decoration included. */
+/* The window under the pointer, with the geometry the drag needs: where its
+ * group is and how big its buffer is. The border is the WM's, and a window with
+ * only that (a server-side decorated one) is grabbed by its frame like any
+ * other. */
+static struct client *grabbable_at(struct wm *wm, double lx, double ly,
+		struct wlr_box *geo) {
+	struct wlr_surface *surface = NULL;
+	double sx = 0, sy = 0;
+	struct client *client = client_at(wm, lx, ly, &surface, &sx, &sy);
+	if (client == NULL || !client->mapped) {
+		return NULL;
+	}
+	wlr_scene_node_coords(&client->group->node, &geo->x, &geo->y);
+	geo->width = client->toplevel->base->surface->current.width;
+	geo->height = client->toplevel->base->surface->current.height;
+	return client;
+}
+
+/* dwl's moveresize(): Super and the left button drags the window, Super and the
+ * right one resizes it. The window leaves the layout on the first press, as
+ * dwl's setfloating() does, or the next arrange would put it back. */
+static void begin_drag(struct wm *wm, enum cursor_mode mode, uint32_t button) {
+	struct wlr_box geo;
+	struct client *client = grabbable_at(wm, wm->pointer_x, wm->pointer_y,
+		&geo);
+	if (client == NULL || geo.width <= 0 || geo.height <= 0) {
+		return;
+	}
+	client->floating = true;
+	wm->grabbed = client;
+	wm->grab_geo = geo;
+	wm->grab_x = (int)wm->pointer_x;
+	wm->grab_y = (int)wm->pointer_y;
+	wm->cursor_mode = mode;
+	if (mode == CURSOR_RESIZE) {
+		// The edges the grab is near move, the opposite ones stay where they
+		// are: grabbing the left half drags the left edge
+		wm->grab_left = wm->grab_x < geo.x + geo.width / 2;
+		wm->grab_top = wm->grab_y < geo.y + geo.height / 2;
+	}
+	wlr_log(WLR_DEBUG, "fx-test: client %d %s from %d,%d (%u)", client->id,
+		mode == CURSOR_MOVE ? "moving" : "resizing", wm->grab_x, wm->grab_y,
+		button);
+}
+
+/* A button press or release from any source. The one rule here is click to
+ * focus: the press goes to the window under the pointer and that window takes
+ * the focus, its own decoration included — unless Super is held, which is the
+ * compositor's own drag and not the client's press. */
 static void pointer_button(struct wm *wm, uint32_t time_msec, uint32_t button,
 		enum wl_pointer_button_state state) {
 	wlr_log(WLR_DEBUG, "fx-test: button %u %s at %.0f,%.0f over client %d",
 		button, state == WL_POINTER_BUTTON_STATE_PRESSED ? "down" : "up",
-		wm->cursor != NULL ? wm->cursor->x : -1,
-		wm->cursor != NULL ? wm->cursor->y : -1, wm->pointer_client);
+		wm->pointer_x, wm->pointer_y, wm->pointer_client);
+	if (state == WL_POINTER_BUTTON_STATE_RELEASED) {
+		if (wm->cursor_mode != CURSOR_PASSTHROUGH) {
+			wm->cursor_mode = CURSOR_PASSTHROUGH;
+			wm->grabbed = NULL;
+			return;
+		}
+	} else if (wm->super_held) {
+		if (button == BTN_LEFT) {
+			begin_drag(wm, CURSOR_MOVE, button);
+			return;
+		} else if (button == BTN_RIGHT) {
+			begin_drag(wm, CURSOR_RESIZE, button);
+			return;
+		}
+	}
 	if (state == WL_POINTER_BUTTON_STATE_PRESSED && wm->pointer_client != 0) {
 		wm_set_focus(wm, wm->pointer_client);
 	}
 	wlr_seat_pointer_notify_button(wm->seat, time_msec, button, state);
+}
+
+/* The pointer moved, and a drag is on: the window follows it. A move puts the
+ * group where the pointer is minus the distance the grab started at; a resize
+ * changes the buffer by how far the pointer travelled, and moves the window's
+ * origin when the edge that was grabbed is the left or the top one. */
+static void drag_motion(struct wm *wm, double lx, double ly) {
+	struct client *client = wm->grabbed;
+	if (client == NULL || client->group == NULL) {
+		wm->cursor_mode = CURSOR_PASSTHROUGH;
+		return;
+	}
+	int dx = (int)lx - wm->grab_x;
+	int dy = (int)ly - wm->grab_y;
+
+	if (wm->cursor_mode == CURSOR_MOVE) {
+		wlr_scene_node_set_position(&client->group->node,
+			wm->grab_geo.x + dx, wm->grab_geo.y + dy);
+		return;
+	}
+
+	int width = wm->grab_geo.width + (wm->grab_left ? -dx : dx);
+	int height = wm->grab_geo.height + (wm->grab_top ? -dy : dy);
+	if (width < 1) {
+		width = 1;
+	}
+	if (height < 1) {
+		height = 1;
+	}
+	wlr_xdg_toplevel_set_size(client->toplevel, width, height);
+	wlr_scene_node_set_position(&client->group->node,
+		wm->grab_geo.x + (wm->grab_left ? dx : 0),
+		wm->grab_geo.y + (wm->grab_top ? dy : 0));
 }
 
 static void handle_cursor_motion(struct wl_listener *listener, void *data) {
@@ -3886,6 +4114,10 @@ static void cmd_key(struct control *control, int argc, char **argv, void *data) 
 static void handle_keyboard_modifiers(struct wl_listener *listener,
 		void *data) {
 	struct keyboard *keyboard = wl_container_of(listener, keyboard, modifiers);
+	// The mouse bindings are gated on it, and the pointer's device path runs
+	// through the same press handler a scenario drives
+	keyboard->wm->super_held =
+		(keyboard->wlr_keyboard->modifiers.depressed & WLR_MODIFIER_LOGO) != 0;
 	wlr_seat_set_keyboard(keyboard->wm->seat, keyboard->wlr_keyboard);
 	wlr_seat_keyboard_notify_modifiers(keyboard->wm->seat,
 		&keyboard->wlr_keyboard->modifiers);
@@ -4214,6 +4446,31 @@ static void arrange(struct wm *wm) {
 
 /* layout <tile|float>: the arrangement as a command, so a scenario says what the
  * geometry must be instead of inferring it from a key press. */
+/* animations <ms>: a window that maps fades in, for that long. 0 is off — no
+ * slot, no pass, the window appears as it would without the effect — which is
+ * the default, so every other scenario and the fixture are untouched. */
+static void cmd_animations(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 2) {
+		control_reply_err(control, argv[0], "usage: %s <ms>", argv[0]);
+		return;
+	}
+	int ms = atoi(argv[1]);
+	if (ms < 0) {
+		control_reply_err(control, argv[0], "a duration cannot be negative");
+		return;
+	}
+	if (ms > 0 && !wm->animation_supported) {
+		control_reply_err(control, argv[0],
+			"the renderer has no animation pass");
+		return;
+	}
+	wm->animations_ms = ms;
+	control_reply_ok(control, argv[0]);
+}
+
 static void cmd_layout(struct control *control, int argc, char **argv,
 		void *data) {
 	struct wm *wm = data;
@@ -4512,6 +4769,7 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "settle", cmd_settle, &wm);
 	control_add_command(wm.control, "move", cmd_move, &wm);
 	control_add_command(wm.control, "layout", cmd_layout, &wm);
+	control_add_command(wm.control, "animations", cmd_animations, &wm);
 	control_add_command(wm.control, "gaps", cmd_gaps, &wm);
 	control_add_command(wm.control, "card", cmd_card, &wm);
 	control_add_command(wm.control, "card_clear", cmd_card_clear, &wm);
@@ -4521,6 +4779,10 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "focus", cmd_focus, &wm);
 	control_add_command(wm.control, "key", cmd_key, &wm);
 	control_add_command(wm.control, "pointer", cmd_pointer, &wm);
+	control_add_command(wm.control, "pointer_press", cmd_pointer_press, &wm);
+	control_add_command(wm.control, "pointer_motion", cmd_pointer_motion, &wm);
+	control_add_command(wm.control, "pointer_release", cmd_pointer_release,
+		&wm);
 	control_add_command(wm.control, "wait_mapped", cmd_wait_mapped, &wm);
 	control_add_command(wm.control, "wait_committed", cmd_wait_committed, &wm);
 	control_add_command(wm.control, "wait_popups", cmd_wait_popups, &wm);
