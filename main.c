@@ -1338,7 +1338,8 @@ static void handle_client_commit(struct wl_listener *listener, void *data) {
 	if (client->mapped) {
 		struct wlr_surface *surface = client->toplevel->base->surface;
 		bool has_effect = wlr_ext_background_effect_v1_get_surface_state(
-			surface) != NULL;		// A client that resizes (a terminal draws its own title bar, and a
+			surface) != NULL;
+		// A client that resizes (a terminal draws its own title bar, and a
 		// tiled one is configured) needs its decorations cut again for the new
 		// box: the border sized for the first one is a frame around a window that
 		// outgrew it. The box follows the window geometry, so a client that moves
@@ -1410,6 +1411,14 @@ static void handle_client_destroy(struct wl_listener *listener, void *data) {
 	if (client->wm->card_client == client->id) {
 		// A card of a window that is gone has nothing left to stand for
 		card_clear(client->wm);
+	}
+	// The group is the window and its effects. Its scene tree goes with the xdg
+	// surface, which wlroots destroys on its own, but the border, the shadow and
+	// the blur are nodes this compositor made: a client that dies — a crash, not
+	// a tidy unmap — left its frame drawn over whatever was behind it
+	if (client->group != NULL) {
+		wlr_scene_node_destroy(&client->group->node);
+		client->group = NULL;
 	}
 	free(client);
 }
