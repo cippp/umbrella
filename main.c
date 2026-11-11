@@ -319,10 +319,10 @@ struct wm {
 	// Where the pointer is, in layout coordinates: the fixture has no cursor to
 	// ask, so the point the device (or a scenario's command) moved it to is kept
 	double pointer_x, pointer_y;
-	// Super held, from the keyboard's modifiers: a drag needs it, and the device
-	// path reads it from the same place a keybinding does
 	// The workspace on screen, 1-based; the digit keys switch it
 	int workspace;
+	// Super held, from the keyboard's modifiers: a drag needs it, and the device
+	// path reads it from the same place a keybinding does
 	bool super_held;
 	// Shift, as the modifier state reports it: it tells switch-workspace from
 	// move-window-to-workspace, and a scenario's `key shift+2` sets it for the
@@ -4209,6 +4209,14 @@ static void cmd_key(struct control *control, int argc, char **argv, void *data) 
 		control_reply_err(control, argv[0], "%s is not handled", argv[1]);
 		return;
 	}
+	if (wm->arrange_pending > 0) {
+		// A keybinding that changes the layout (a window sent to another
+		// workspace, one less in this one) is answered like `layout`: when the
+		// windows are the size it just asked for, not before
+		wm->arrange_reply_pending = true;
+		snprintf(wm->arrange_reply, sizeof(wm->arrange_reply), "%s", argv[0]);
+		return;
+	}
 	control_reply_ok(control, argv[0]);
 }
 
@@ -4519,6 +4527,13 @@ static void cmd_workspace(struct control *control, int argc, char **argv,
 		return;
 	}
 	workspace_switch(wm, index);
+	if (wm->arrange_pending > 0) {
+		// The windows that came on screen were just configured; the reply waits
+		// for them, as `layout` does
+		wm->arrange_reply_pending = true;
+		snprintf(wm->arrange_reply, sizeof(wm->arrange_reply), "%s", argv[0]);
+		return;
+	}
 	control_reply_ok(control, argv[0]);
 }
 
