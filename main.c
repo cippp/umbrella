@@ -63,6 +63,10 @@
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/fx/clipped_region.h>
 #include <wlr/types/wlr_xdg_shell.h>
+#include <wlr/types/wlr_xdg_decoration_v1.h>
+// The obsolete KDE protocol, kept for the clients that never moved to
+// xdg-decoration: GTK4 is one, and it is the only thing ghostty asks for
+#include <wlr/types/wlr_server_decoration.h>
 #include <wlr/util/log.h>
 
 #include "control.h"
@@ -165,6 +169,16 @@ struct client {
 	// is how a scenario changes the content without depending on time
 	pid_t pid;
 	struct wlr_xdg_toplevel *toplevel;
+	// Server-side decorations: the client is told to drop its own frame, so the
+	// border this compositor draws is the only frame. The reply waits for the
+	// surface's first commit (see client_apply_decoration_mode()), and it is NULL
+	// for a client that never asked for a decoration
+	struct wlr_xdg_toplevel_decoration_v1 *decoration;
+	struct wl_listener decoration_request_mode;
+	struct wl_listener decoration_destroy;
+	bool decoration_listeners_added;
+	// What this client was told, for the log and for `clients`
+	enum wlr_xdg_toplevel_decoration_v1_mode decoration_mode;
 	// The window and its effects share this node, so moving the window moves
 	// the decorations with it
 	struct wlr_scene_tree *group;
@@ -264,6 +278,11 @@ struct wm {
 
 	struct wl_listener new_toplevel;
 	bool new_toplevel_added;
+	// A server-side decoration policy needs both protocols: foot and alacritty
+	// speak xdg-decoration, GTK speaks only the KDE one
+	struct wlr_xdg_decoration_manager_v1 *decoration_manager;
+	struct wlr_server_decoration_manager *kde_decoration_manager;
+	struct wl_listener new_decoration;
 	struct wl_listener new_layer_surface;
 	bool new_layer_surface_added;
 	// One tree per layer of the protocol, so a surface is drawn where dwl draws
@@ -380,6 +399,10 @@ static void wm_fini(struct wm *wm) {
 	}
 	if (wm->new_toplevel_added) {
 		wl_list_remove(&wm->new_toplevel.link);
+	}
+	if (wm->decoration_manager != NULL) {
+		// The manager asserts on the way out that nobody listens any more
+		wl_list_remove(&wm->new_decoration.link);
 	}
 	if (wm->new_layer_surface_added) {
 		wl_list_remove(&wm->new_layer_surface.link);
@@ -1432,6 +1455,82 @@ static void handle_client_commit(struct wl_listener *listener, void *data) {
  *
  * Without it every client waits forever, nothing maps, and the effects have
  * nothing to attach to: a capture would only ever see an empty scene. */
+/* The client a toplevel or a surface belongs to. Both decoration protocols carry
+ * a surface, and the two are the same window. */
+static struct client *client_for_toplevel(struct wm *wm,
+		struct wlr_xdg_toplevel *toplevel) {
+	struct client *client;
+	wl_list_for_each(client, &wm->clients, link) {
+		if (client->toplevel == toplevel) {
+			return client;
+		}
+	}
+	return NULL;
+}
+
+/* The client asked for a decoration; this compositor answers with the server
+ * side, so the window gives up its title bar and the border around the box is the
+ * only frame. What the client paints then is the window itself, which is what
+ * makes a border at the box edge visible instead of buried under the client's own
+ * frame (docs/new-wm.md).
+ *
+ * The answer cannot be given when the decoration is created. foot and alacritty
+ * ask before their first commit, the surface is not initialized then, and
+ * wlr_xdg_surface_schedule_configure() asserts on that — the compositor dies of
+ * it. dwl guards the same call the same way (`c->surface.xdg->initialized`). The
+ * reply goes out at the first commit instead, and again whenever the client asks
+ * a second time. */
+static void client_apply_decoration_mode(struct client *client) {
+	if (client->decoration == NULL || !client->toplevel->base->initialized) {
+		return;
+	}
+	client->decoration_mode = wlr_xdg_toplevel_decoration_v1_set_mode(
+		client->decoration, WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+	wlr_log(WLR_DEBUG, "fx-test: client %d: decorations server side", client->id);
+}
+
+/* data is NULL here: wlroots emits request_mode with no argument, so the
+ * decoration and the window come from the listener the client owns */
+static void handle_decoration_request_mode(struct wl_listener *listener,
+		void *data) {
+	struct client *client = wl_container_of(listener, client,
+		decoration_request_mode);
+	client_apply_decoration_mode(client);
+}
+
+static void handle_decoration_destroy(struct wl_listener *listener, void *data) {
+	struct client *client = wl_container_of(listener, client, decoration_destroy);
+	// wlroots asserts both signal lists are empty right after this event, so a
+	// listener that stays is a crash, decoration or client destroyed first
+	if (client->decoration_listeners_added) {
+		wl_list_remove(&client->decoration_request_mode.link);
+		wl_list_remove(&client->decoration_destroy.link);
+		client->decoration_listeners_added = false;
+	}
+	client->decoration = NULL;
+	client->decoration_mode = WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_NONE;
+}
+
+static void handle_new_decoration(struct wl_listener *listener, void *data) {
+	struct wm *wm = wl_container_of(listener, wm, new_decoration);
+	struct wlr_xdg_toplevel_decoration_v1 *decoration = data;
+
+	struct client *client = client_for_toplevel(wm, decoration->toplevel);
+	if (client == NULL) {
+		wlr_log(WLR_ERROR, "fx-test: a decoration for an unknown toplevel");
+		return;
+	}
+	client->decoration = decoration;
+	client->decoration_request_mode.notify = handle_decoration_request_mode;
+	wl_signal_add(&decoration->events.request_mode,
+		&client->decoration_request_mode);
+	client->decoration_destroy.notify = handle_decoration_destroy;
+	wl_signal_add(&decoration->events.destroy, &client->decoration_destroy);
+	client->decoration_listeners_added = true;
+
+	client_apply_decoration_mode(client);
+}
+
 static void handle_client_initial_commit(struct wl_listener *listener, void *data) {
 	struct client *client = wl_container_of(listener, client, initial_commit);
 
@@ -1440,6 +1539,10 @@ static void handle_client_initial_commit(struct wl_listener *listener, void *dat
 	}
 	wl_list_remove(&client->initial_commit.link);
 	client->initial_commit_added = false;
+
+	// The surface exists now, so the decoration can be answered (a configure
+	// before this point is not allowed)
+	client_apply_decoration_mode(client);
 
 	// 0x0 is "size yourself": this WM does not arrange anything
 	wlr_xdg_toplevel_set_size(client->toplevel, 0, 0);
@@ -1450,6 +1553,11 @@ static void handle_client_destroy(struct wl_listener *listener, void *data) {
 	struct client *client = wl_container_of(listener, client, destroy);
 	if (client->initial_commit_added) {
 		wl_list_remove(&client->initial_commit.link);
+	}
+	if (client->decoration_listeners_added) {
+		wl_list_remove(&client->decoration_request_mode.link);
+		wl_list_remove(&client->decoration_destroy.link);
+		client->decoration_listeners_added = false;
 	}
 	wl_list_remove(&client->new_popup.link);
 	wl_list_remove(&client->map.link);
@@ -3962,6 +4070,28 @@ int main(int argc, char **argv) {
 	wm.new_toplevel.notify = handle_new_toplevel;
 	wl_signal_add(&xdg_shell->events.new_toplevel, &wm.new_toplevel);
 	wm.new_toplevel_added = true;
+
+	// Server-side decorations, both protocols. xdg-decoration is the one foot
+	// and alacritty speak; GTK never adopted it and asks through the obsolete
+	// KDE protocol instead, which is why both are here (see docs/new-wm.md). The
+	// KDE one has no answer to give: its default mode is what a client is told
+	// when it creates the object, and a later request from the client is what
+	// the client gets.
+	wm.decoration_manager = wlr_xdg_decoration_manager_v1_create(wm.display, 1);
+	if (wm.decoration_manager == NULL) {
+		wlr_log(WLR_ERROR, "fx-test: cannot create the decoration manager");
+		goto error_allocator;
+	}
+	wm.new_decoration.notify = handle_new_decoration;
+	wl_signal_add(&wm.decoration_manager->events.new_toplevel_decoration,
+		&wm.new_decoration);
+	wm.kde_decoration_manager = wlr_server_decoration_manager_create(wm.display);
+	if (wm.kde_decoration_manager == NULL) {
+		wlr_log(WLR_ERROR, "fx-test: cannot create the KDE decoration manager");
+		goto error_allocator;
+	}
+	wlr_server_decoration_manager_set_default_mode(wm.kde_decoration_manager,
+		WLR_SERVER_DECORATION_MANAGER_MODE_SERVER);
 
 	// 4 is what this compositor arranges: the layers, the anchor, the margin,
 	// the size, the exclusive zone and the keyboard interactivity

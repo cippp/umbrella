@@ -117,6 +117,38 @@ layer_shell_private_code = custom_target(
 	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+# The two decoration protocols, client side only: the compositor's half is in
+# wlroots (`wlr_xdg_decoration_v1`, `wlr_server_decoration`), while a client that
+# asks for server-side decorations has to speak the protocol itself. xdg-decoration
+# is an upstream one; the KDE one is obsolete, kept because GTK never adopted
+# xdg-decoration and is the client that still asks through it (docs/new-wm.md).
+decoration_xml = wl_protocol_dir / 'unstable/xdg-decoration/xdg-decoration-unstable-v1.xml'
+decoration_client_header = custom_target(
+	'xdg-decoration-client-header',
+	input: decoration_xml,
+	output: 'xdg-decoration-unstable-v1-client-protocol.h',
+	command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+decoration_private_code = custom_target(
+	'xdg-decoration-private-code',
+	input: decoration_xml,
+	output: 'xdg-decoration-unstable-v1-protocol.c',
+	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+kde_decoration_xml = files('protocols/server-decoration.xml')
+kde_decoration_client_header = custom_target(
+	'server-decoration-client-header',
+	input: kde_decoration_xml,
+	output: 'server-decoration-client-protocol.h',
+	command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+kde_decoration_private_code = custom_target(
+	'server-decoration-private-code',
+	input: kde_decoration_xml,
+	output: 'server-decoration-protocol.c',
+	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
 # The control channel is built and tested before there is a compositor to run
 # it in: it only needs wayland-server, and the test talks to it over its socket
 # (docs/plan-fx-test.md F2).
@@ -141,6 +173,10 @@ test_toplevel = executable(
 		bg_effect_private_code,
 		fractional_scale_client_header,
 		fractional_scale_private_code,
+		decoration_client_header,
+		decoration_private_code,
+		kde_decoration_client_header,
+		kde_decoration_private_code,
 	],
 	dependencies: [wayland_client_dep, control_client_dep],
 )

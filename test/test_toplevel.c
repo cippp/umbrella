@@ -12,6 +12,7 @@
  *                 [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]
  *                 [--subsurface WxH@X,Y:RRGGBB[AA]]
  *                 [--geometry X,Y,WxH]
+ *                 [--decoration | --kde-decoration]
  *                 [--scale N] [--fractional-scale]
  *
  * `--layer-shell` makes it a layer-shell surface instead of a toplevel: a
@@ -91,7 +92,9 @@
 #include "control_client.h"
 #include "ext-background-effect-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
+#include "server-decoration-client-protocol.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
 #define DEFAULT_WIDTH 200
@@ -187,6 +190,21 @@ struct client {
 	// Below the parent instead of over it, so the wallpaper is behind it: the
 	// backdrop a menu's own blur has to sample (dwl's --popup-outside)
 	bool popup_outside;
+
+	// Server-side decorations. With `--decoration` the client asks through
+	// xdg-decoration and keeps its own frame until the compositor answers with
+	// the server side; with `--kde-decoration` it asks through the obsolete KDE
+	// protocol, which sends no mode until something changes, and a client that
+	// binds it (GTK) takes the server side for granted. Either way, the frame the
+	// scenario asked for with `--subsurface`/`--geometry` is dropped when the
+	// answer is the server side: that is what the window looks like then.
+	bool wants_decoration;
+	bool wants_kde_decoration;
+	bool decoration_server_side;
+	struct zxdg_decoration_manager_v1 *decoration_manager;
+	struct zxdg_toplevel_decoration_v1 *decoration;
+	struct org_kde_kwin_server_decoration_manager *kde_decoration_manager;
+	struct org_kde_kwin_server_decoration *kde_decoration;
 
 	// A subsurface inside the window: a second surface of the same window, in
 	// the parent's tree, which is what makes the window more than one buffer
@@ -355,6 +373,63 @@ static bool draw(struct client *client) {
 		client->color, client->has_alpha);
 }
 
+/* The compositor answered with the server side, so it draws the frame: the
+ * window gives up the one the scenario asked for with `--subsurface` and
+ * `--geometry`. Both go: a leftover title bar would be a surface of a window that
+ * no longer has one, and a geometry that still starts 26 px above the buffer
+ * would place the window by a bar nobody draws. */
+static void drop_client_side_decorations(struct client *client) {
+	if (client->decoration_server_side) {
+		return;
+	}
+	client->decoration_server_side = true;
+	if (client->subsurface != NULL) {
+		wl_subsurface_destroy(client->subsurface);
+		client->subsurface = NULL;
+	}
+	if (client->sub_surface != NULL) {
+		wl_surface_destroy(client->sub_surface);
+		client->sub_surface = NULL;
+	}
+	client->has_subsurface = false;
+	if (client->has_geometry && client->xdg_surface != NULL) {
+		client->has_geometry = false;
+		// The whole surface: a window whose box starts where its buffer does
+		xdg_surface_set_window_geometry(client->xdg_surface, 0, 0,
+			client->width, client->height);
+	}
+	if (client->mapped) {
+		draw(client);
+	}
+}
+
+static void handle_decoration_configure(void *data,
+		struct zxdg_toplevel_decoration_v1 *decoration, uint32_t mode) {
+	struct client *client = data;
+
+	if (mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE) {
+		drop_client_side_decorations(client);
+	}
+}
+
+static const struct zxdg_toplevel_decoration_v1_listener decoration_listener = {
+	.configure = handle_decoration_configure,
+};
+
+static void handle_kde_decoration_mode(void *data,
+		struct org_kde_kwin_server_decoration *decoration, uint32_t mode) {
+	struct client *client = data;
+
+	if (mode == ORG_KDE_KWIN_SERVER_DECORATION_MANAGER_MODE_SERVER) {
+		drop_client_side_decorations(client);
+	}
+}
+
+static const struct org_kde_kwin_server_decoration_listener
+		kde_decoration_listener = {
+	.mode = handle_kde_decoration_mode,
+};
+
 /* --- the control channel ------------------------------------------------ */
 
 /* The reply to a command that changes what the window shows waits for this: the
@@ -468,6 +543,14 @@ static void handle_global(void *data, struct wl_registry *registry, uint32_t nam
 			== 0) {
 		client->fractional_manager = wl_registry_bind(registry, name,
 			&wp_fractional_scale_manager_v1_interface, 1);
+	} else if (strcmp(interface, zxdg_decoration_manager_v1_interface.name)
+			== 0) {
+		client->decoration_manager = wl_registry_bind(registry, name,
+			&zxdg_decoration_manager_v1_interface, 1);
+	} else if (strcmp(interface,
+			org_kde_kwin_server_decoration_manager_interface.name) == 0) {
+		client->kde_decoration_manager = wl_registry_bind(registry, name,
+			&org_kde_kwin_server_decoration_manager_interface, 1);
 	} else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
 		// 4 is where keyboard_interactivity comes from, which is the last
 		// version this client asks a question of
@@ -996,6 +1079,10 @@ int main(int argc, char **argv) {
 				fprintf(stderr, "test-toplevel: --popup-size wants WxH\n");
 				return 1;
 			}
+		} else if (strcmp(argv[i], "--decoration") == 0) {
+			client.wants_decoration = true;
+		} else if (strcmp(argv[i], "--kde-decoration") == 0) {
+			client.wants_kde_decoration = true;
 		} else if (strcmp(argv[i], "--geometry") == 0 && i + 1 < argc) {
 			if (!parse_box(argv[++i], &client.geometry)) {
 				fprintf(stderr, "test-toplevel: --geometry wants X,Y,WxH\n");
@@ -1019,6 +1106,7 @@ int main(int argc, char **argv) {
 				" [--margin N] [--layer L]]"
 				" [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]"
 				" [--subsurface WxH@X,Y:RRGGBB[AA]] [--geometry X,Y,WxH]"
+				" [--decoration | --kde-decoration]"
 				" [--scale N] [--fractional-scale]\n", argv[0]);
 			return 1;
 		}
@@ -1121,6 +1209,31 @@ int main(int argc, char **argv) {
 		xdg_toplevel_add_listener(client.toplevel, &toplevel_listener, &client);
 		xdg_toplevel_set_title(client.toplevel, "test window");
 		xdg_toplevel_set_app_id(client.toplevel, "fx-test-toplevel");
+
+		if (client.wants_decoration && client.decoration_manager != NULL) {
+			client.decoration =
+				zxdg_decoration_manager_v1_get_toplevel_decoration(
+					client.decoration_manager, client.toplevel);
+			zxdg_toplevel_decoration_v1_add_listener(client.decoration,
+				&decoration_listener, &client);
+			// What this client would like: its own title bar. The compositor may
+			// answer with the server side, and then the frame goes away
+			zxdg_toplevel_decoration_v1_set_mode(client.decoration,
+				ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+		}
+		if (client.wants_kde_decoration && client.kde_decoration_manager != NULL) {
+			client.kde_decoration =
+				org_kde_kwin_server_decoration_manager_create(
+					client.kde_decoration_manager, client.surface);
+			org_kde_kwin_server_decoration_add_listener(client.kde_decoration,
+				&kde_decoration_listener, &client);
+			// Nothing is requested on purpose: this protocol sends its mode only
+			// when something changes, so a client that asks for nothing is never
+			// told anything. GTK is the client that still binds it, and it takes
+			// the server side as given — measured: it drops its own frame with
+			// no mode event at all (docs/new-wm.md)
+			drop_client_side_decorations(&client);
+		}
 
 		wl_surface_commit(client.surface);
 	}
