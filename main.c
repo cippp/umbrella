@@ -141,6 +141,11 @@ struct output {
 	// the wallpaper and below every window
 	struct wlr_scene_optimized_blur *blur_cache;
 
+	// The part of the output the windows may use: the box minus what the layer
+	// surfaces reserved with an exclusive zone, as arrange_layers() computes it.
+	// Empty until the first arrange, and then the whole output
+	struct wlr_box usable;
+
 	// `perf`: one timer per frame that is still in flight
 	struct perf_timer perf_timers[PERF_TIMERS];
 	int perf_next;
@@ -161,6 +166,9 @@ struct client {
 	// `--wm` placed it once, and a client that unmaps and maps again keeps its
 	// place instead of cascading further
 	bool placed;
+	// Out of the layout: the window keeps the geometry it has and `arrange()`
+	// leaves it alone (Super+f, or a dialog that asks to float)
+	bool floating;
 	// The window box the decorations were built for: a client that resizes (or
 	// moves its own frame) has them rebuilt, or the border is left around a box
 	// the window has outgrown
@@ -318,7 +326,9 @@ struct wm {
 	// How many of those configures are still unanswered, and whether a `layout`
 	// command is waiting for them
 	int arrange_pending;
-	bool layout_reply_pending;
+	bool arrange_reply_pending;
+	// The command whose reply waits for those acks (`layout`, `gaps`)
+	char arrange_reply[32];
 	// Set at the start of wm_fini(): the display destroys the clients, and a
 	// client that goes away re-arranges the rest, which must not touch a layout
 	// that is being torn down
@@ -397,6 +407,9 @@ struct wm {
 	float shadow_sigma;
 	// The ring of opaque rects around every window, default BORDER_WIDTH
 	int border_width;
+	// The space between two tiles, dwl's `gaps`; 0 by default, and `gaps <px>`
+	// changes it. dwl's outer gaps (out_gaps) are not ported
+	int gaps;
 	// Per corner, like the renderer takes them: `set_effects radius N` sets all
 	// four, `corner_radii` sets them apart. The scenario that rotates the output
 	// needs one corner rounded and three square, because a symmetric shape would
@@ -1246,6 +1259,8 @@ static void client_apply_effects(struct client *client) {
 static void place_client(struct wm *wm, struct client *client);
 /* One function from (clients, outputs) to geometry, defined next to it. */
 static void arrange(struct wm *wm);
+/* Super+f, defined with the layout: it changes what arrange() sees. */
+static void toggle_floating(struct wm *wm);
 
 static void handle_client_map(struct wl_listener *listener, void *data) {
 	struct client *client = wl_container_of(listener, client, map);
@@ -1458,9 +1473,9 @@ static void handle_client_commit(struct wl_listener *listener, void *data) {
 	if (client->arrange_pending) {
 		// Its ack of the configure: the window is the size the layout asked for
 		client->arrange_pending = false;
-		if (--wm->arrange_pending == 0 && wm->layout_reply_pending) {
-			wm->layout_reply_pending = false;
-			control_reply_ok(wm->control, "layout");
+		if (--wm->arrange_pending == 0 && wm->arrange_reply_pending) {
+			wm->arrange_reply_pending = false;
+			control_reply_ok(wm->control, wm->arrange_reply);
 			control_reply_send(wm->control);
 		}
 	}
@@ -1642,9 +1657,9 @@ static void handle_client_destroy(struct wl_listener *listener, void *data) {
 		// Nothing will ack that configure now; the command cannot wait for it
 		client->arrange_pending = false;
 		if (--client->wm->arrange_pending == 0 &&
-				client->wm->layout_reply_pending) {
-			client->wm->layout_reply_pending = false;
-			control_reply_ok(client->wm->control, "layout");
+				client->wm->arrange_reply_pending) {
+			client->wm->arrange_reply_pending = false;
+			control_reply_ok(client->wm->control, client->wm->arrange_reply);
 			control_reply_send(client->wm->control);
 		}
 	}
@@ -1897,6 +1912,21 @@ static void arrange_layers(struct wm *wm, struct wlr_output *output) {
 				layer_surface_update_blur(layer_surface);
 			}
 		}
+	}
+
+	// What the windows get is what the panels left: a bar that takes the top 40
+	// px is space the tiling must not put a window under
+	struct output *out;
+	wl_list_for_each(out, &wm->outputs, link) {
+		if (out->wlr_output != output) {
+			continue;
+		}
+		if (!wlr_box_equal(&out->usable, &usable_area)) {
+			out->usable = usable_area;
+			// A panel asked for space, or gave it back: the windows make room
+			arrange(wm);
+		}
+		break;
 	}
 }
 
@@ -3775,21 +3805,22 @@ static void handle_cursor_frame(struct wl_listener *listener, void *data) {
 	wlr_seat_pointer_notify_frame(wm->seat);
 }
 
-static void focus_next(struct wm *wm) {
-	if (wl_list_empty(&wm->clients)) {
+/* Swap with the window used before this one — alt+tab's one press. The head of
+ * the focus order is the window in front, so the second entry is the one the
+ * user came from, and pressing the key again goes back: the order is walked, not
+ * cycled through, because a walk over every window needs the key's release and
+ * this compositor's keybinding layer does not see it yet. */
+static void focus_last(struct wm *wm) {
+	if (wl_list_empty(&wm->focus_order)) {
 		return;
 	}
-	struct client *client;
-	struct client *last = wl_container_of(wm->clients.prev, last, link);
-	wl_list_for_each(client, &wm->clients, link) {
-		if (client->id == wm->focused) {
-			struct client *next = wl_container_of(client->link.next, next,
-				link);
-			// wl_list is circular: past the last comes the first
-			wm_set_focus(wm, next->id);
-			return;
-		}
+	struct client *head = wl_container_of(wm->focus_order.next, head, focus_link);
+	if (head->id != wm->focused || head->focus_link.next == &wm->focus_order) {
+		// Nothing has the focus, or there is nothing else to swap with
+		return;
 	}
+	struct client *last = wl_container_of(head->focus_link.next, last,
+		focus_link);
 	wm_set_focus(wm, last->id);
 }
 
@@ -3808,10 +3839,48 @@ static bool handle_keybinding(struct wm *wm, xkb_keysym_t sym) {
 		return true;
 	}
 	case XKB_KEY_Tab:
-		focus_next(wm);
+		focus_last(wm);
+		return true;
+	case XKB_KEY_f:
+		toggle_floating(wm);
 		return true;
 	}
 	return false;
+}
+
+/* key <name>: one of the keys this WM binds, run through the handler the
+ * keyboard runs. A scenario has no keyboard — the fixture has no input at all —
+ * and a keybinding is a step like any other: it can be called and its effect
+ * asserted on. The names are the WM's own bindings, not every keysym. */
+static void cmd_key(struct control *control, int argc, char **argv, void *data) {
+	struct wm *wm = data;
+
+	if (argc != 2) {
+		control_reply_err(control, argv[0], "usage: key <name>");
+		return;
+	}
+	static const struct {
+		const char *name;
+		xkb_keysym_t sym;
+	} keys[] = {
+		{ "tab", XKB_KEY_Tab },
+		{ "escape", XKB_KEY_Escape },
+		{ "q", XKB_KEY_q },
+		{ "f", XKB_KEY_f },
+	};
+	for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+		if (strcmp(argv[1], keys[i].name) != 0) {
+			continue;
+		}
+		if (!handle_keybinding(wm, keys[i].sym)) {
+			control_reply_err(control, argv[0], "%s is not handled",
+				keys[i].name);
+			return;
+		}
+		control_reply_ok(control, argv[0]);
+		return;
+	}
+	control_reply_err(control, argv[0], "unknown key %s", argv[1]);
 }
 
 static void handle_keyboard_modifiers(struct wl_listener *listener,
@@ -4004,11 +4073,14 @@ static struct output *output_of_client(struct wm *wm, struct client *client) {
 /* One output's windows, dwl's tile(): one master column on the left at the
  * default mfact, the rest stacked in equal rows on the right, and the last row
  * takes the remainder so the stack ends at the output's edge. The box is the
- * output's: a layer surface's exclusive zone is reserved by arrange_layers()
- * for the scene and is not taken out of what the windows get yet. */
+ * output's usable area, so the space a panel reserved is not used. */
 static void arrange_output(struct wm *wm, struct output *output) {
-	struct wlr_box box;
-	wlr_output_layout_get_box(wm->output_layout, output->wlr_output, &box);
+	// The usable area once a layer surface has reserved anything, the output's
+	// box before that (and on an output no panel ever touched)
+	struct wlr_box box = output->usable;
+	if (box.width <= 0 || box.height <= 0) {
+		wlr_output_layout_get_box(wm->output_layout, output->wlr_output, &box);
+	}
 	if (box.width <= 0 || box.height <= 0) {
 		return;
 	}
@@ -4016,7 +4088,8 @@ static void arrange_output(struct wm *wm, struct output *output) {
 	struct client *client;
 	int count = 0;
 	wl_list_for_each(client, &wm->clients, link) {
-		if (client->mapped && output_of_client(wm, client) == output) {
+		if (client->mapped && !client->floating
+				&& output_of_client(wm, client) == output) {
 			count++;
 		}
 	}
@@ -4024,27 +4097,34 @@ static void arrange_output(struct wm *wm, struct output *output) {
 		return;
 	}
 
-	// The list is newest first, so the window that just arrived is the master
+	// The list is newest first, so the window that just arrived is the master,
+	// and the gap between two tiles is dwl's `gaps` (none when there is nothing
+	// to put a gap against)
 	const double mfact = 0.55;
+	int gap = count > 1 ? wm->gaps : 0;
 	int master_width = count > 1 ? (int)(box.width * mfact) : box.width;
+	int stacked_y = 0;
 	int index = 0;
 	wl_list_for_each(client, &wm->clients, link) {
-		if (!client->mapped || output_of_client(wm, client) != output) {
+		if (!client->mapped || client->floating
+				|| output_of_client(wm, client) != output) {
 			continue;
 		}
 		struct wlr_box tile = {
 			.x = box.x, .y = box.y,
-			.width = master_width, .height = box.height,
+			.width = master_width - gap, .height = box.height,
 		};
 		if (count > 1 && index > 0) {
 			int stack = count - 1;
 			int row = index - 1;
-			int height = box.height / stack;
+			// Like dwl: what is left of the height, divided by the rows left,
+			// so the gaps that were taken out are not counted again
+			int height = (box.height - stacked_y) / (stack - row);
 			tile.x = box.x + master_width;
 			tile.width = box.width - master_width;
-			tile.y = box.y + row * height;
-			tile.height = row == stack - 1
-				? box.height - row * height : height;
+			tile.y = box.y + stacked_y;
+			tile.height = height;
+			stacked_y += height + gap;
 		}
 		// The tile is the border's box, as dwl's tile() treats it: the border is
 		// drawn outside the window, so the buffer is what is left inside it — a
@@ -4052,11 +4132,22 @@ static void arrange_output(struct wm *wm, struct output *output) {
 		int border = wm->border_width;
 		int width = tile.width - 2 * border;
 		int height = tile.height - 2 * border;
-		wlr_xdg_toplevel_set_size(client->toplevel, width > 0 ? width : 1,
-			height > 0 ? height : 1);
+		if (width <= 0) {
+			width = 1;
+		}
+		if (height <= 0) {
+			height = 1;
+		}
+		// Only a window whose size really changes has a commit to wait for: a
+		// configure with the size it already has needs no ack, and the command
+		// that asked for the arrangement would wait for one that never comes
+		struct wlr_surface *surface = client->toplevel->base->surface;
+		bool resized = width != surface->current.width
+			|| height != surface->current.height;
+		wlr_xdg_toplevel_set_size(client->toplevel, width, height);
 		wlr_scene_node_set_position(&client->group->node, tile.x + border,
 			tile.y + border);
-		if (!client->arrange_pending) {
+		if (resized && !client->arrange_pending) {
 			client->arrange_pending = true;
 			wm->arrange_pending++;
 		}
@@ -4067,6 +4158,50 @@ static void arrange_output(struct wm *wm, struct output *output) {
 /* One function from (clients, outputs) to geometry, the step a scenario can call
  * and assert on: dwl's tile() and arrange() walk the monitor list while they
  * change the clients' state, and nothing outside them can ask for the result. */
+/* The space between the tiles: dwl's tile() keeps `gaps` between the master
+ * column and the stack, and between two stacked rows. A single window has no
+ * gap — there is nothing on the other side of it — and a floating window is not
+ * in the layout at all. */
+static void cmd_gaps(struct control *control, int argc, char **argv, void *data) {
+	struct wm *wm = data;
+
+	if (argc != 2) {
+		control_reply_err(control, argv[0], "usage: %s <px>", argv[0]);
+		return;
+	}
+	int gaps = atoi(argv[1]);
+	if (gaps < 0) {
+		control_reply_err(control, argv[0], "a gap cannot be negative");
+		return;
+	}
+	wm->gaps = gaps;
+	arrange(wm);
+	if (wm->arrange_pending > 0) {
+		// Like `layout`: answered when the last window is the size this asked
+		// for, so a dump after the reply is the layout with the gap in it
+		wm->arrange_reply_pending = true;
+		snprintf(wm->arrange_reply, sizeof(wm->arrange_reply), "%s", argv[0]);
+		return;
+	}
+	control_reply_ok(control, argv[0]);
+}
+
+/* Super+f: the focused window leaves the layout, or joins it again. It keeps the
+ * geometry it had, as dwl's togglefloating() does — a floating window that wants
+ * another size is a window that is resized. */
+static void toggle_floating(struct wm *wm) {
+	struct client *client = find_client(wm, wm->focused);
+	if (client == NULL) {
+		return;
+	}
+	client->floating = !client->floating;
+	if (wm->wm_mode) {
+		wlr_log(WLR_DEBUG, "fx-test: client %d %s", client->id,
+			client->floating ? "floating" : "tiled");
+	}
+	arrange(wm);
+}
+
 static void arrange(struct wm *wm) {
 	if (wm->shutting_down || wm->layout != LAYOUT_TILE) {
 		return;
@@ -4101,7 +4236,8 @@ static void cmd_layout(struct control *control, int argc, char **argv,
 	if (wm->arrange_pending > 0) {
 		// Answered by the last window's commit: a scenario that dumps after the
 		// reply sees the geometry it asked for, not the one before it
-		wm->layout_reply_pending = true;
+		wm->arrange_reply_pending = true;
+		snprintf(wm->arrange_reply, sizeof(wm->arrange_reply), "%s", argv[0]);
 		return;
 	}
 	control_reply_ok(control, argv[0]);
@@ -4376,12 +4512,14 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "settle", cmd_settle, &wm);
 	control_add_command(wm.control, "move", cmd_move, &wm);
 	control_add_command(wm.control, "layout", cmd_layout, &wm);
+	control_add_command(wm.control, "gaps", cmd_gaps, &wm);
 	control_add_command(wm.control, "card", cmd_card, &wm);
 	control_add_command(wm.control, "card_clear", cmd_card_clear, &wm);
 	control_add_command(wm.control, "card_clip", cmd_card_clip, &wm);
 	control_add_command(wm.control, "card_outputs", cmd_card_outputs, &wm);
 	control_add_command(wm.control, "signal_client", cmd_signal_client, &wm);
 	control_add_command(wm.control, "focus", cmd_focus, &wm);
+	control_add_command(wm.control, "key", cmd_key, &wm);
 	control_add_command(wm.control, "pointer", cmd_pointer, &wm);
 	control_add_command(wm.control, "wait_mapped", cmd_wait_mapped, &wm);
 	control_add_command(wm.control, "wait_committed", cmd_wait_committed, &wm);

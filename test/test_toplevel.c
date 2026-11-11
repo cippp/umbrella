@@ -158,6 +158,9 @@ struct client {
 
 	// A layer-shell surface instead of a toplevel, with where it goes
 	bool use_layer_shell;
+	// What a layer surface asks the compositor to reserve for it: -1 means "no
+	// exclusive zone", which is what a notification asks for
+	int exclusive_zone;
 	struct zwlr_layer_surface_v1 *layer_surface;
 	uint32_t anchor;
 	int margin;
@@ -1068,6 +1071,13 @@ int main(int argc, char **argv) {
 					" number\n");
 				return 1;
 			}
+		} else if (strcmp(argv[i], "--exclusive") == 0 && i + 1 < argc) {
+			client.exclusive_zone = atoi(argv[++i]);
+			if (client.exclusive_zone < 0) {
+				fprintf(stderr, "test-toplevel: --exclusive wants a non-negative"
+					" number\n");
+				return 1;
+			}
 		} else if (strcmp(argv[i], "--layer") == 0 && i + 1 < argc) {
 			if (!parse_layer(argv[++i], &client.layer)) {
 				fprintf(stderr, "test-toplevel: --layer wants background|bottom|"
@@ -1209,7 +1219,8 @@ int main(int argc, char **argv) {
 		zwlr_layer_surface_v1_set_anchor(client.layer_surface, client.anchor);
 		zwlr_layer_surface_v1_set_margin(client.layer_surface, client.margin,
 			client.margin, client.margin, client.margin);
-		zwlr_layer_surface_v1_set_exclusive_zone(client.layer_surface, -1);
+		zwlr_layer_surface_v1_set_exclusive_zone(client.layer_surface,
+			client.exclusive_zone);
 		zwlr_layer_surface_v1_set_keyboard_interactivity(client.layer_surface,
 			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
 
