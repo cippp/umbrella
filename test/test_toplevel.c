@@ -136,6 +136,10 @@ struct client {
 	struct xdg_surface *xdg_surface;
 	struct xdg_toplevel *toplevel;
 	bool configured;
+	// The compositor configured another size, and the ack has to be followed by
+	// a buffer of it: a window that keeps its old buffer is a window the
+	// compositor only moved
+	bool resize_pending;
 	// The window box the client declares; the buffer may be bigger (a client
 	// side title bar in a subsurface) or the box may be an inset of it
 	struct rect geometry;
@@ -231,6 +235,7 @@ struct client {
 static int signal_pipe[2] = { -1, -1 };
 
 static void handle_sigusr1(int signal_number);
+static bool draw(struct client *client);
 static bool draw_popup(struct client *client);
 static void create_popup(struct client *client);
 
@@ -247,6 +252,15 @@ static void handle_xdg_surface_configure(void *data, struct xdg_surface *surface
 	struct client *client = data;
 	xdg_surface_ack_configure(surface, serial);
 	client->configured = true;
+	// A compositor that sizes the window — a tiling one — has to see the new
+	// size, and the configure is the only place it can ask for it: the buffer is
+	// drawn again at the size it gave, as a toolkit does. That commit is also
+	// the ack's, which is what a `layout` command waits for
+	if (client->mapped && client->resize_pending) {
+		client->resize_pending = false;
+		draw(client);
+		wl_display_flush(client->display);
+	}
 }
 
 static const struct xdg_surface_listener xdg_surface_listener = {
@@ -257,9 +271,11 @@ static void handle_toplevel_configure(void *data, struct xdg_toplevel *toplevel,
 		int32_t width, int32_t height, struct wl_array *states) {
 	struct client *client = data;
 	// 0 means "you choose", which this client does
-	if (width > 0 && height > 0) {
+	if (width > 0 && height > 0 &&
+			(width != client->width || height != client->height)) {
 		client->width = width;
 		client->height = height;
+		client->resize_pending = true;
 	}
 }
 

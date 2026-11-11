@@ -195,6 +195,9 @@ struct client {
 
 	bool mapped;
 	unsigned commit_count;
+	// `layout` configured this window and is waiting for the commit that acks
+	// the configure, so the command can answer when the geometry is in place
+	bool arrange_pending;
 	// Whether the scene is drawing this surface's backdrop blur (F3): the client
 	// set the object, so this compositor keeps no whole-surface blur of its own,
 	// and only a commit that changes this answer has to rebuild the decorations
@@ -236,6 +239,14 @@ struct card_track {
 	int updates;
 	int outputs;
 	char names[128];
+};
+
+/* How the windows are placed. A scenario starts in FLOAT, which is what every
+ * other scenario and the fixture rely on: the size the client asked for, one
+ * cascade step per window. `layout tile` switches to arrange(). */
+enum layout {
+	LAYOUT_FLOAT,
+	LAYOUT_TILE,
 };
 
 struct wm {
@@ -294,6 +305,16 @@ struct wm {
 	int next_client_id;
 	// The client id that has the focus, 0 for none
 	int focused;
+	// Floating (cascaded) until a scenario or a key asks for tiling
+	enum layout layout;
+	// How many of those configures are still unanswered, and whether a `layout`
+	// command is waiting for them
+	int arrange_pending;
+	bool layout_reply_pending;
+	// Set at the start of wm_fini(): the display destroys the clients, and a
+	// client that goes away re-arranges the rest, which must not touch a layout
+	// that is being torn down
+	bool shutting_down;
 
 	// "card": a window's content in a tree of its own, placed and sized by the
 	// compositor — what an overview is made of. The window stays in the scene,
@@ -394,6 +415,8 @@ struct wm {
 /* Destroys whatever exists, in the order wlroots wants: no listener may be left
  * on an object that is being freed. */
 static void wm_fini(struct wm *wm) {
+	// The display destroys the clients below, and each one re-arranges
+	wm->shutting_down = true;
 	if (wm->new_output_added) {
 		wl_list_remove(&wm->new_output.link);
 	}
@@ -1207,6 +1230,8 @@ static void client_apply_effects(struct client *client) {
 
 /* Defined with the `--wm` code below: only that mode places a window. */
 static void place_client(struct wm *wm, struct client *client);
+/* One function from (clients, outputs) to geometry, defined next to it. */
+static void arrange(struct wm *wm);
 
 static void handle_client_map(struct wl_listener *listener, void *data) {
 	struct client *client = wl_container_of(listener, client, map);
@@ -1218,6 +1243,11 @@ static void handle_client_map(struct wl_listener *listener, void *data) {
 	if (client->wm->wm_mode && !client->placed) {
 		client->placed = true;
 		place_client(client->wm, client);
+	}
+	// A tiled window takes its place in the layout, and the others make room:
+	// the cascade is only where an unplaced window would land
+	if (client->wm->layout == LAYOUT_TILE) {
+		arrange(client->wm);
 	}
 	client_apply_effects(client);
 	// A new window takes the focus, and a scenario says otherwise with `focus`
@@ -1411,6 +1441,16 @@ static void handle_client_commit(struct wl_listener *listener, void *data) {
 
 	client->commit_count++;
 
+	if (client->arrange_pending) {
+		// Its ack of the configure: the window is the size the layout asked for
+		client->arrange_pending = false;
+		if (--wm->arrange_pending == 0 && wm->layout_reply_pending) {
+			wm->layout_reply_pending = false;
+			control_reply_ok(wm->control, "layout");
+			control_reply_send(wm->control);
+		}
+	}
+
 	// The blur region of a surface with an effect object is the scene's business
 	// (F3): it follows the commit by itself, node and size. What is left for this
 	// compositor is the object appearing or going away, because that decides
@@ -1564,6 +1604,20 @@ static void handle_client_destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&client->commit.link);
 	wl_list_remove(&client->destroy.link);
 	wl_list_remove(&client->link);
+	if (client->arrange_pending) {
+		// Nothing will ack that configure now; the command cannot wait for it
+		client->arrange_pending = false;
+		if (--client->wm->arrange_pending == 0 &&
+				client->wm->layout_reply_pending) {
+			client->wm->layout_reply_pending = false;
+			control_reply_ok(client->wm->control, "layout");
+			control_reply_send(client->wm->control);
+		}
+	}
+	if (!client->wm->shutting_down && client->wm->layout == LAYOUT_TILE) {
+		// The space it had is the space the others share now
+		arrange(client->wm);
+	}
 	if (client->wm->map_wait == client->id) {
 		// The window it was waiting for is gone; the command can only be told
 		client->wm->map_wait = 0;
@@ -3869,11 +3923,9 @@ static bool wm_input_init(struct wm *wm) {
 	return true;
 }
 
-/* Floating, cascaded, wrapped inside the output: this compositor does not tile.
- * dwl's arrange() is what the new WM ports next (docs/new-wm.md), and until then
- * a window keeps the size it asked for and lands 40 px off the one before it. */
-
-
+/* Floating and cascaded: the window keeps the size it asked for and lands 40 px
+ * off the one before it. This is what an unplaced window does, and it stays the
+ * whole placement when the layout is floating. */
 static void place_client(struct wm *wm, struct client *client) {
 	struct wlr_box box;
 	wlr_output_layout_get_box(wm->output_layout, NULL, &box);
@@ -3884,6 +3936,138 @@ static void place_client(struct wm *wm, struct client *client) {
 	int offset = ((client->id - 1) % 8) * step;
 	wlr_scene_node_set_position(&client->group->node, box.x + offset,
 		box.y + offset);
+}
+
+/* The output a window belongs to: the one under the centre of its box, or the
+ * first one when that centre is off the layout, so a window dragged half off an
+ * edge keeps the output it still covers. */
+static struct output *output_of_client(struct wm *wm, struct client *client) {
+	int x = 0, y = 0;
+	wlr_scene_node_coords(&client->group->node, &x, &y);
+	struct wlr_box box = client->effect_box;
+	if (box.width <= 0 || box.height <= 0) {
+		box.width = client->toplevel->base->surface->current.width;
+		box.height = client->toplevel->base->surface->current.height;
+	}
+	struct wlr_output *wlr_output = wlr_output_layout_output_at(
+		wm->output_layout, x + box.x + box.width / 2,
+		y + box.y + box.height / 2);
+	struct output *output;
+	wl_list_for_each(output, &wm->outputs, link) {
+		if (output->wlr_output == wlr_output) {
+			return output;
+		}
+	}
+	if (wl_list_empty(&wm->outputs)) {
+		return NULL;
+	}
+	return wl_container_of(wm->outputs.next, output, link);
+}
+
+/* One output's windows, dwl's tile(): one master column on the left at the
+ * default mfact, the rest stacked in equal rows on the right, and the last row
+ * takes the remainder so the stack ends at the output's edge. The box is the
+ * output's: a layer surface's exclusive zone is reserved by arrange_layers()
+ * for the scene and is not taken out of what the windows get yet. */
+static void arrange_output(struct wm *wm, struct output *output) {
+	struct wlr_box box;
+	wlr_output_layout_get_box(wm->output_layout, output->wlr_output, &box);
+	if (box.width <= 0 || box.height <= 0) {
+		return;
+	}
+
+	struct client *client;
+	int count = 0;
+	wl_list_for_each(client, &wm->clients, link) {
+		if (client->mapped && output_of_client(wm, client) == output) {
+			count++;
+		}
+	}
+	if (count == 0) {
+		return;
+	}
+
+	// The list is newest first, so the window that just arrived is the master
+	const double mfact = 0.55;
+	int master_width = count > 1 ? (int)(box.width * mfact) : box.width;
+	int index = 0;
+	wl_list_for_each(client, &wm->clients, link) {
+		if (!client->mapped || output_of_client(wm, client) != output) {
+			continue;
+		}
+		struct wlr_box tile = {
+			.x = box.x, .y = box.y,
+			.width = master_width, .height = box.height,
+		};
+		if (count > 1 && index > 0) {
+			int stack = count - 1;
+			int row = index - 1;
+			int height = box.height / stack;
+			tile.x = box.x + master_width;
+			tile.width = box.width - master_width;
+			tile.y = box.y + row * height;
+			tile.height = row == stack - 1
+				? box.height - row * height : height;
+		}
+		// The tile is the border's box, as dwl's tile() treats it: the border is
+		// drawn outside the window, so the buffer is what is left inside it — a
+		// window at the output's edge would otherwise have its frame off-screen
+		int border = wm->border_width;
+		int width = tile.width - 2 * border;
+		int height = tile.height - 2 * border;
+		wlr_xdg_toplevel_set_size(client->toplevel, width > 0 ? width : 1,
+			height > 0 ? height : 1);
+		wlr_scene_node_set_position(&client->group->node, tile.x + border,
+			tile.y + border);
+		if (!client->arrange_pending) {
+			client->arrange_pending = true;
+			wm->arrange_pending++;
+		}
+		index++;
+	}
+}
+
+/* One function from (clients, outputs) to geometry, the step a scenario can call
+ * and assert on: dwl's tile() and arrange() walk the monitor list while they
+ * change the clients' state, and nothing outside them can ask for the result. */
+static void arrange(struct wm *wm) {
+	if (wm->shutting_down || wm->layout != LAYOUT_TILE) {
+		return;
+	}
+	struct output *output;
+	wl_list_for_each(output, &wm->outputs, link) {
+		arrange_output(wm, output);
+	}
+}
+
+/* layout <tile|float>: the arrangement as a command, so a scenario says what the
+ * geometry must be instead of inferring it from a key press. */
+static void cmd_layout(struct control *control, int argc, char **argv,
+		void *data) {
+	struct wm *wm = data;
+
+	if (argc != 2) {
+		control_reply_err(control, argv[0], "usage: layout <tile|float>");
+		return;
+	}
+	if (strcmp(argv[1], "tile") == 0) {
+		wm->layout = LAYOUT_TILE;
+		arrange(wm);
+	} else if (strcmp(argv[1], "float") == 0) {
+		// The windows stay where the tiling left them, as they do in dwl's
+		// floating layout, until something places them again
+		wm->layout = LAYOUT_FLOAT;
+	} else {
+		control_reply_err(control, argv[0], "unknown layout %s", argv[1]);
+		return;
+	}
+	if (wm->arrange_pending > 0) {
+		// Answered by the last window's commit: a scenario that dumps after the
+		// reply sees the geometry it asked for, not the one before it
+		wm->layout_reply_pending = true;
+		return;
+	}
+	control_reply_ok(control, argv[0]);
 }
 
 /* The hit-test and the click at a point, through the handlers the devices go
@@ -4153,6 +4337,7 @@ int main(int argc, char **argv) {
 	control_add_command(wm.control, "spawn_client", cmd_spawn_client, &wm);
 	control_add_command(wm.control, "settle", cmd_settle, &wm);
 	control_add_command(wm.control, "move", cmd_move, &wm);
+	control_add_command(wm.control, "layout", cmd_layout, &wm);
 	control_add_command(wm.control, "card", cmd_card, &wm);
 	control_add_command(wm.control, "card_clear", cmd_card_clear, &wm);
 	control_add_command(wm.control, "card_clip", cmd_card_clip, &wm);
