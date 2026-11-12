@@ -961,6 +961,27 @@ static void handle_control_fullscreen(struct control_client *control, int argc,
 	control_client_reply_ok(control, argv[0]);
 }
 
+/* `maximize on|off`: the client asks for the maximized state itself, the way a
+ * toolkit's maximize button does. Same contract as `fullscreen`: the reply says
+ * the request went out, and the pixels say what the compositor did with it. */
+static void handle_control_maximize(struct control_client *control, int argc,
+		char **argv, void *data) {
+	struct client *client = data;
+
+	if (argc != 2 || (strcmp(argv[1], "on") != 0
+			&& strcmp(argv[1], "off") != 0)) {
+		control_client_reply_err(control, argv[0], "usage: maximize on|off");
+		return;
+	}
+	if (strcmp(argv[1], "on") == 0) {
+		xdg_toplevel_set_maximized(client->toplevel);
+	} else {
+		xdg_toplevel_unset_maximized(client->toplevel);
+	}
+	wl_display_flush(client->display);
+	control_client_reply_ok(control, argv[0]);
+}
+
 /* `commit`: another buffer of the same colour, which is what a scenario needs
  * when it wants the compositor to see a new frame of an unchanged state. */
 static void handle_control_commit(struct control_client *control, int argc,
@@ -1345,6 +1366,8 @@ int main(int argc, char **argv) {
 			handle_control_popup, &client);
 		control_client_add_command(client.control, "fullscreen",
 			handle_control_fullscreen, &client);
+		control_client_add_command(client.control, "maximize",
+			handle_control_maximize, &client);
 		control_client_add_command(client.control, "commit",
 			handle_control_commit, &client);
 	}
