@@ -937,6 +937,30 @@ static void handle_control_popup(struct control_client *control, int argc,
 	control_client_reply_ok(control, argv[0]);
 }
 
+/* `fullscreen on|off`: the window asks the compositor for the state itself, the
+ * way a video player does, instead of a keybinding doing it from outside. The
+ * answer is a configure, so the reply says the request went out and a scenario
+ * waits for the pixels. */
+static void handle_control_fullscreen(struct control_client *control, int argc,
+		char **argv, void *data) {
+	struct client *client = data;
+
+	if (argc != 2 || (strcmp(argv[1], "on") != 0
+			&& strcmp(argv[1], "off") != 0)) {
+		control_client_reply_err(control, argv[0],
+			"usage: fullscreen on|off");
+		return;
+	}
+	if (strcmp(argv[1], "on") == 0) {
+		// No output: the compositor decides which one it is
+		xdg_toplevel_set_fullscreen(client->toplevel, NULL);
+	} else {
+		xdg_toplevel_unset_fullscreen(client->toplevel);
+	}
+	wl_display_flush(client->display);
+	control_client_reply_ok(control, argv[0]);
+}
+
 /* `commit`: another buffer of the same colour, which is what a scenario needs
  * when it wants the compositor to see a new frame of an unchanged state. */
 static void handle_control_commit(struct control_client *control, int argc,
@@ -1319,6 +1343,8 @@ int main(int argc, char **argv) {
 			handle_control_region, &client);
 		control_client_add_command(client.control, "popup",
 			handle_control_popup, &client);
+		control_client_add_command(client.control, "fullscreen",
+			handle_control_fullscreen, &client);
 		control_client_add_command(client.control, "commit",
 			handle_control_commit, &client);
 	}
