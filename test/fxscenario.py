@@ -97,7 +97,7 @@ class Channel:
 class Compositor:
     """A running compositor and the captures taken from it."""
 
-    def __init__(self, exe, width, height, renderer=None):
+    def __init__(self, exe, width, height, renderer=None, args=None):
         self.runtime = tempfile.mkdtemp()
         os.chmod(self.runtime, 0o700)
         self.control_path = os.path.join(self.runtime, "control.sock")
@@ -118,8 +118,11 @@ class Compositor:
 
         self.log_path = os.path.join(self.runtime, "log")
         self.log = open(self.log_path, "wb")
-        self.process = subprocess.Popen([exe], env=env, stdout=self.log,
-                                        stderr=self.log)
+        # The arguments belong to the compositor: fx-test's fixture is its
+        # default, new-wm's is `--test`, and neither harness should carry the
+        # other's spelling
+        self.process = subprocess.Popen([exe] + list(args or []), env=env,
+                                        stdout=self.log, stderr=self.log)
         self.channel = None
         self.capture_count = 0
 
