@@ -90,6 +90,24 @@ fractional_scale_private_code = custom_target(
 	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+# xdg-activation-v1 is staging, and the test client asks for a window to be
+# brought forward with it (the `activate` command): a compositor that implements
+# the global has a policy to answer, and this is the only way a scenario can ask
+# it to.
+activation_xml = wl_protocol_dir / 'staging/xdg-activation/xdg-activation-v1.xml'
+activation_client_header = custom_target(
+	'xdg-activation-client-header',
+	input: activation_xml,
+	output: 'xdg-activation-v1-client-protocol.h',
+	command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+activation_private_code = custom_target(
+	'xdg-activation-private-code',
+	input: activation_xml,
+	output: 'xdg-activation-v1-protocol.c',
+	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
 # wlr-layer-shell is not an upstream wayland-protocols protocol: it lives in
 # wlroots, and this checkout has its XML (the copy dwl builds its client from is
 # the same file). Both sides are generated here: the client side like xdg-shell's
@@ -173,6 +191,8 @@ test_toplevel = executable(
 		bg_effect_private_code,
 		fractional_scale_client_header,
 		fractional_scale_private_code,
+		activation_client_header,
+		activation_private_code,
 		decoration_client_header,
 		decoration_private_code,
 		kde_decoration_client_header,

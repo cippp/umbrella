@@ -14,7 +14,7 @@
  *                 [--geometry X,Y,WxH]
  *                 [--decoration | --kde-decoration]
  *                 [--scale N] [--fractional-scale] [--shrink WxH]
- *                 [--log-states]
+ *                 [--log-states] [--log-globals]
  *
  * `--layer-shell` makes it a layer-shell surface instead of a toplevel: a
  * notification or a panel, not a window. `--anchor top-right --margin 24
@@ -72,6 +72,11 @@
  * client says stays in surface-local coordinates, which is what makes the two
  * different: `--size` and `--blur-region` do not change when the scale does.
  *
+ * `--log-globals` prints every global the registry announces, with its version
+ * (`fx-test: global xdg_activation_v1 1`). A client that is missing one of them
+ * is what a warning in a terminal's first line is about, so a scenario about
+ * the globals asks the client instead of trusting a list in the compositor.
+ *
  * `--log-states` prints the tiled state of every configure it is sent
  * (`fx-test: toplevel tiled top bottom left right`, or `... tiled none`), which
  * is how a scenario hears what the compositor decided: a tiling compositor has
@@ -102,6 +107,7 @@
 #include "fractional-scale-v1-client-protocol.h"
 #include "server-decoration-client-protocol.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#include "xdg-activation-v1-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
@@ -242,6 +248,13 @@ struct client {
 	uint32_t sub_color;
 	bool sub_has_alpha;
 	bool has_subsurface;
+
+	// xdg-activation: the `activate` command asks for this window to be brought
+	// forward, with a token of its own
+	struct xdg_activation_v1 *activation;
+	// Prints every global the registry announces (`--log-globals`), which is how
+	// a scenario asserts what a real client is offered before it draws
+	bool log_globals;
 
 	// The harness' end of the conversation (`--control`), and the reply that is
 	// waiting for the compositor to catch up with what this client just sent
@@ -605,6 +618,12 @@ static void apply_blur_region(struct client *client, struct rect region) {
 static void handle_global(void *data, struct wl_registry *registry, uint32_t name,
 		const char *interface, uint32_t version) {
 	struct client *client = data;
+
+	if (client->log_globals) {
+		printf("fx-test: global %s %u\n", interface, version);
+		fflush(stdout);
+	}
+
 	if (strcmp(interface, wl_compositor_interface.name) == 0) {
 		client->compositor = wl_registry_bind(registry, name,
 			&wl_compositor_interface, version < 4 ? version : 4);
@@ -613,6 +632,11 @@ static void handle_global(void *data, struct wl_registry *registry, uint32_t nam
 	} else if (strcmp(interface, wl_subcompositor_interface.name) == 0) {
 		client->subcompositor = wl_registry_bind(registry, name,
 			&wl_subcompositor_interface, 1);
+	} else if (strcmp(interface, xdg_activation_v1_interface.name) == 0) {
+		// The token a client asks to be activated with: one version of the
+		// protocol, and the client needs only the activate request
+		client->activation = wl_registry_bind(registry, name,
+			&xdg_activation_v1_interface, version < 1 ? version : 1);
 	} else if (strcmp(interface, xdg_wm_base_interface.name) == 0) {
 		// Version 2 is where configure's `tiled_*` states appear: a client that
 		// binds version 1 is sent none of them, and a scenario about what the
@@ -1049,6 +1073,51 @@ static void handle_control_maximize(struct control_client *control, int argc,
 	control_client_reply_ok(control, argv[0]);
 }
 
+/* The token arrives with a string, and the activation is that string together
+ * with the surface to bring forward: a client with an input serial would send
+ * it with the token (`set_serial`) and a compositor would weigh it, but a test
+ * client has no input events to point at. */
+static void handle_token_done(void *data,
+		struct xdg_activation_token_v1 *token, const char *token_str) {
+	struct client *client = data;
+
+	if (client->surface != NULL) {
+		xdg_activation_v1_activate(client->activation, token_str,
+			client->surface);
+	}
+	xdg_activation_token_v1_destroy(token);
+}
+
+static const struct xdg_activation_token_v1_listener token_listener = {
+	.done = handle_token_done,
+};
+
+/* `activate`: this window asks to be brought forward, the way a toolkit does
+ * when a notification is clicked. The reply says the request went out; whether
+ * the window got the focus is the compositor's answer, and a scenario reads it
+ * from `focused`. */
+static void handle_control_activate(struct control_client *control, int argc,
+		char **argv, void *data) {
+	struct client *client = data;
+
+	if (argc != 1) {
+		control_client_reply_err(control, argv[0], "usage: activate");
+		return;
+	}
+	if (client->activation == NULL) {
+		control_client_reply_err(control, argv[0],
+			"the compositor has no xdg-activation");
+		return;
+	}
+
+	struct xdg_activation_token_v1 *token =
+		xdg_activation_v1_get_activation_token(client->activation);
+	xdg_activation_token_v1_add_listener(token, &token_listener, client);
+	xdg_activation_token_v1_commit(token);
+	wl_display_flush(client->display);
+	control_client_reply_ok(control, argv[0]);
+}
+
 /* `commit`: another buffer of the same colour, which is what a scenario needs
  * when it wants the compositor to see a new frame of an unchanged state. */
 static void handle_control_commit(struct control_client *control, int argc,
@@ -1129,6 +1198,8 @@ int main(int argc, char **argv) {
 			}
 		} else if (strcmp(argv[i], "--log-states") == 0) {
 			client.log_states = true;
+		} else if (strcmp(argv[i], "--log-globals") == 0) {
+			client.log_globals = true;
 		} else if (strcmp(argv[i], "--shrink") == 0 && i + 1 < argc) {
 			if (!parse_size(argv[++i], &client.shrink_width,
 					&client.shrink_height)) {
@@ -1253,7 +1324,8 @@ int main(int argc, char **argv) {
 				" [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]"
 				" [--subsurface WxH@X,Y:RRGGBB[AA]] [--geometry X,Y,WxH]"
 				" [--decoration | --kde-decoration]"
-				" [--scale N] [--fractional-scale] [--log-states]\n", argv[0]);
+				" [--scale N] [--fractional-scale] [--log-states]"
+				" [--log-globals]\n", argv[0]);
 			return 1;
 		}
 	}
@@ -1443,6 +1515,8 @@ int main(int argc, char **argv) {
 			handle_control_fullscreen, &client);
 		control_client_add_command(client.control, "maximize",
 			handle_control_maximize, &client);
+		control_client_add_command(client.control, "activate",
+			handle_control_activate, &client);
 		control_client_add_command(client.control, "commit",
 			handle_control_commit, &client);
 	}
