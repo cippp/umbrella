@@ -4,13 +4,14 @@
 The old item was "GLES2/Vulkan parity for the blur", and the reason it could not
 be answered is that every blur in this compositor sits under something: a window
 whose alpha is composited over it, a popup's parent, a layer surface. That
-composition is where the two renderers legitimately disagree — Vulkan composites
-in linear light, GLES2 in display space
-(`docs/design-decisions/renderer-divergences.md`, row 4) — so a capture of a
-window over a blur measures the composition first and the blur second. This
-scenario removes the composition: `blur_rect` is a blur node of its own, over
-the checker wallpaper, with no surface above it. What the output shows inside
-the rectangle is the blur, and only the blur.
+composition used to be the part the two renderers drew differently — Vulkan in
+linear light, GLES2 in display space
+(`docs/design-decisions/renderer-divergences.md`) — so a capture of a window
+over a blur measured the composition first and the blur second. The renderers
+are in one colour space now, but this scenario is still the one that isolates
+the blur: `blur_rect` is a blur node of its own, over the checker wallpaper,
+with no surface above it. What the output shows inside the rectangle is the
+blur, and only the blur.
 
 The parity assertion alone would be worthless, and that is measured, not
 asserted: with the blur turned off, both renderers draw the untouched checker and

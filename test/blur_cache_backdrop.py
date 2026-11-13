@@ -136,15 +136,15 @@ def main():
                         mae=1.0, max_delta=1, frac_over_8=0.0)
 
     # What the window shows is the blurred checkerboard, not the backdrop's own
-    # cells and not an empty window: measured 95/187/95 on Vulkan and
-    # 79.5/143/79.5 on GLES2 (the two composites differ, row 4 of
-    # docs/design-decisions/renderer-divergences.md), and the raw cells would be
-    # 128 apart in red and blue. A band, not a number, because the two renderers
-    # legitimately differ by that much
+    # cells and not an empty window: measured 79.5/143/79.5 on both renderers
+    # (the composition is at parity, docs/design-decisions/
+    # renderer-divergences.md), and the raw cells would be 128 apart in red and
+    # blue. The band is wide enough for the two Kawase chains' own sampling
+    # difference (Vulkan measured 79.1) and far too narrow for the cells
     for name, image in (("with the ring", with_ring),
                         ("the chain", chain)):
         check_region_stats(image, INTERIOR, "%s: the blur of the checker" % name,
-                           mean_min=[60, 120, 60], mean_max=[110, 200, 110],
+                           mean_min=[72, 135, 72], mean_max=[87, 151, 87],
                            std_max=[2.0, 2.0, 2.0], range_max=[8, 8, 8])
 
     print("blur_cache_backdrop: the cache holds the backdrop, not the border")

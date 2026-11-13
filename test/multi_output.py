@@ -17,13 +17,11 @@ The ring matters here as in `focus.py`: a partial capture still redraws the
 damage the last frames left in it, and the two full dumps above are in it, so one
 capture per output is thrown away before the compared ones.
 
-Both renderers run, each with its own band for the shadow: the mask is composited
-in linear light on Vulkan and in display space on GLES2 (see
-`docs/design-decisions/renderer-divergences.md`), so the same sigma leaves
-`(0,184,71)` on GLES2 and `(0,220,143)` on Vulkan one pixel below the border. A
-band wide enough for both would accept a shadow of the wrong width; the green
-channel of the wallpaper (255) is above both maxima either way, so a shadow that
-is not drawn there fails on both.
+Both renderers run with the same band for the shadow: the mask is composited in
+the display space on both (`docs/design-decisions/renderer-divergences.md`), so
+the same sigma leaves `(0,184,71)` one pixel below the border on either. The
+band's green channel (255 on the wallpaper) is above the shadow's, so a shadow
+that is not drawn there fails on both.
 """
 
 import os
@@ -43,12 +41,9 @@ WIN_X, WIN_Y, WIN_W, WIN_H = 1000, 100, 400, 300
 BACKGROUND = (0, 255, 0)
 WHITE = (255, 255, 255)
 
-# One pixel below the border's outer edge on the second output: the shadow, on
-# both renderers, with the wallpaper's (0,255,0) outside the band
-SHADOW = {
-    "gles2": {"low": (0, 150, 40), "high": (20, 215, 110)},
-    "vulkan": {"low": (0, 190, 110), "high": (20, 240, 180)},
-}
+# One pixel below the border's outer edge on the second output: the shadow, the
+# same on both renderers, with the wallpaper's (0,255,0) outside the band
+SHADOW = {"low": (0, 150, 40), "high": (20, 215, 110)}
 
 
 def scenario(renderer):
@@ -113,7 +108,7 @@ def scenario(renderer):
     # Below it, past the seam: the ring has to be drawn here too. A shadow
     # clipped to the window's own output leaves the wallpaper's (0,255,0)
     check_pixel(right_window, 60, 405, "%s: the shadow below the window, on the "
-                "second output" % renderer, **SHADOW[renderer])
+                "second output" % renderer, **SHADOW)
 
     # --- after the move -----------------------------------------------------------
     # The vacated area on the left is wallpaper again

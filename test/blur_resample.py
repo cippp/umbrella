@@ -81,10 +81,10 @@ def main():
     # which are 128 apart on green and on blue, so a standard deviation of 4
     # cannot be a picture of them.
     #
-    # Measured with this code: green (94.7, 186.2, 94.7), std 0.7/1.3/0.7, range
-    # 4/8/4; blue (94.7, 139.7, 186.2), std 0.7/0.7/1.3, range 4/6/8. The limits
-    # are dwl's, widened a little: they describe a blur, not this driver's
-    # rounding of it
+    # Measured with this code, green (79.3, 142.7, 79.3), std 0.6/0.7/0.6, range
+    # 3/5/3; blue (79.3, 111.2, 142.7), std 0.6/0.7/0.7, range 3/4/5; Vulkan reads
+    # 0.3 lower on every channel, its chain's own sampling. The limits are dwl's,
+    # widened a little: they describe a blur, not this driver's rounding of it
     check_region_stats(before, REGION, "the green wallpaper blurred",
                        mean_min=[55, 110, 55], mean_max=[110, 200, 110],
                        std_max=[4, 4, 4], range_max=[12, 8, 12])

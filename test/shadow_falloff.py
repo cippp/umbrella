@@ -19,13 +19,12 @@ And one property of the decoration: fx-test draws the border *outside* the
 window, so the shadow starts one border width further out. The probes are at the
 same distances from the *outer edge*, which is where dwl's probes start too.
 
-The bands are per renderer, and the test runs both. One set of bands wide enough
-for GLES2 and Vulkan (26 against 90 in blue, 20 px out) would pass a falloff of
-the wrong width: it was the price of running on whichever renderer the
-environment named, which is also how the whole suite once ran twice on Vulkan.
-Measured, sigma 40: 20 px out is (0,229,26) on GLES2 and (0,243,90) on Vulkan;
-sigma 20 gives (0,255,0) and (0,255,0), sigma 60 gives (0,203,52) and
-(0,230,124), so these bands fail both.
+The bands are one set for both renderers, which the test runs in turn: the shadow
+mask is composited in the display space on both
+(docs/design-decisions/renderer-divergences.md), so the same pixels are the
+answer on GLES2 and on Vulkan. Measured, sigma 40: 20 px out is (0,229,26) on
+both; sigma 20 gives (0,255,0), sigma 60 gives (0,203,52), so these bands fail
+two sigmas either side.
 """
 
 import os
@@ -45,16 +44,11 @@ BORDER = 4
 # sigma 40. fx-test has one shadow for every window.
 SHADOW_SIGMA = 40
 
-# The measured value at each distance from the outer edge, per renderer. The
-# two disagree because the shadow mask is composited in linear light on Vulkan
-# and in display space on GLES2 (docs/design-decisions/renderer-divergences.md),
-# which a low-alpha blue over green turns into more than twice the blue.
-MEASURED = {
-    "gles2": {20: (0, 229, 26), 10: (0, 194, 61), 6: (0, 176, 79),
-              1: (0, 151, 104)},
-    "vulkan": {20: (0, 243, 90), 10: (0, 225, 133), 6: (0, 216, 149),
-               1: (0, 201, 169)},
-}
+# The measured value at each distance from the outer edge. The same on both
+# renderers: a low-alpha blue over green is the case that used to split them,
+# and it does not any more.
+MEASURED = {20: (0, 229, 26), 10: (0, 194, 61), 6: (0, 176, 79),
+            1: (0, 151, 104)}
 # Room for driver rounding, not for a wrong falloff: half the sigma moves the
 # blue channel by at least 26 at every probe
 TOLERANCE = 6
@@ -75,7 +69,7 @@ def probe(renderer):
                                   WIDTH, HEIGHT))
 
     y = WIN_Y + WIN_H // 2
-    for distance, want in sorted(MEASURED[renderer].items(), reverse=True):
+    for distance, want in sorted(MEASURED.items(), reverse=True):
         low = tuple(max(0, c - (1 if i == 0 else TOLERANCE))
                     for i, c in enumerate(want))
         high = tuple(min(255, c + (1 if i == 0 else TOLERANCE))
@@ -93,7 +87,7 @@ def main():
     for renderer in ("gles2", "vulkan"):
         probe(renderer)
     print("shadow_falloff: the shadow is a gradient over the green background, "
-          "with its own bands on each renderer")
+          "at the same bands on both renderers")
     return 0
 
 

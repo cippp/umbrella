@@ -24,12 +24,12 @@ of the test:
     pixels come from a premultiplied value here. Passing `00ff0040` would draw
     straight alpha — green 255, not 64 — and every probe below would fail.
 
-The bands are per renderer, and the test runs both: Vulkan composites the alpha
-in linear light and GLES2 in display space, which turns a 25% green over
-(0,128,255) into (0,160,191) on GLES2 and (0,171,224) on Vulkan
-(docs/design-decisions/renderer-divergences.md). One range wide enough for both
-would accept green 112, which is what premultiplying twice gives, so the
-renderers get their own bands. Measured, tolerance 8.
+The band is one for both renderers, which the test runs in turn: the alpha is
+composited in the display space on both (docs/design-decisions/renderer-
+divergences.md), so a 25% green over (0,128,255) is (0,160,191) on GLES2 and on
+Vulkan alike. The band is tight enough to fail the two ways the blend goes
+wrong: premultiplying twice leaves green 112, and linear light left blue 224.
+Measured, tolerance 8.
 """
 
 import os
@@ -46,13 +46,10 @@ WIDTH, HEIGHT = 1280, 720
 WIN_X, WIN_Y, WIN_W, WIN_H = 100, 100, 600, 400
 WALLPAPER = "0080ff"
 
-# The measured blend in the window, per renderer (see the module comment), and
-# the wallpaper outside it. One level of slack on the red channel, where the
-# expected value is 0 whatever the renderer does.
-BLEND = {
-    "gles2": (0, 160, 191),
-    "vulkan": (0, 171, 224),
-}
+# The measured blend in the window (see the module comment) and the wallpaper
+# outside it. One level of slack on the red channel, where the expected value is
+# 0 whatever the renderer does.
+BLEND = (0, 160, 191)
 OUTSIDE = (0, 128, 255)
 TOLERANCE = 8
 
@@ -74,7 +71,7 @@ def band(centre, tolerance):
 
 
 def scenario(renderer):
-    blend_low, blend_high = band(BLEND[renderer], TOLERANCE)
+    blend_low, blend_high = band(BLEND, TOLERANCE)
     outside_low, outside_high = band(OUTSIDE, TOLERANCE)
 
     with fx.Compositor(EXE, WIDTH, HEIGHT, renderer=renderer) as compositor:
