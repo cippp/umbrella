@@ -13,7 +13,7 @@
  *                 [--subsurface WxH@X,Y:RRGGBB[AA]]
  *                 [--geometry X,Y,WxH]
  *                 [--decoration | --kde-decoration]
- *                 [--scale N] [--fractional-scale]
+ *                 [--scale N] [--fractional-scale] [--shrink WxH]
  *
  * `--layer-shell` makes it a layer-shell surface instead of a toplevel: a
  * notification or a panel, not a window. `--anchor top-right --margin 24
@@ -140,6 +140,12 @@ struct client {
 	// a buffer of it: a window that keeps its old buffer is a window the
 	// compositor only moved
 	bool resize_pending;
+	// How much smaller than the configured size this client draws, per axis:
+	// foot rounds a window down to its own cell grid and lands a few pixels
+	// short, and a scenario about what a compositor does with that needs a
+	// client that does it on purpose (`--shrink WxH`)
+	int shrink_width;
+	int shrink_height;
 	// The window box the client declares; the buffer may be bigger (a client
 	// side title bar in a subsurface) or the box may be an inset of it
 	struct rect geometry;
@@ -273,6 +279,14 @@ static const struct xdg_surface_listener xdg_surface_listener = {
 static void handle_toplevel_configure(void *data, struct xdg_toplevel *toplevel,
 		int32_t width, int32_t height, struct wl_array *states) {
 	struct client *client = data;
+	// The window this client draws is its own business: a shortcut of the size
+	// it was given, but never nothing
+	if (width > client->shrink_width) {
+		width -= client->shrink_width;
+	}
+	if (height > client->shrink_height) {
+		height -= client->shrink_height;
+	}
 	// 0 means "you choose", which this client does
 	if (width > 0 && height > 0 &&
 			(width != client->width || height != client->height)) {
@@ -1060,6 +1074,12 @@ int main(int argc, char **argv) {
 				fprintf(stderr, "test-toplevel: --size wants WxH\n");
 				return 1;
 			}
+		} else if (strcmp(argv[i], "--shrink") == 0 && i + 1 < argc) {
+			if (!parse_size(argv[++i], &client.shrink_width,
+					&client.shrink_height)) {
+				fprintf(stderr, "test-toplevel: --shrink wants WxH\n");
+				return 1;
+			}
 		} else if (strcmp(argv[i], "--color") == 0 && i + 1 < argc) {
 			if (!parse_color(argv[++i], &client.color, &client.has_alpha)) {
 				fprintf(stderr, "test-toplevel: --color wants RRGGBB or RRGGBBAA\n");
@@ -1171,7 +1191,7 @@ int main(int argc, char **argv) {
 			client.has_subsurface = true;
 		} else {
 			fprintf(stderr, "usage: %s [--size WxH] [--color RRGGBB[AA]]"
-				" [--toggle RRGGBB[AA]] [--popup [--popup-toggle]"
+				" [--shrink WxH] [--toggle RRGGBB[AA]] [--popup [--popup-toggle]"
 				" [--popup-outside] [--popup-color RRGGBB[AA]]"
 				" [--popup-size WxH]] [--layer-shell [--anchor EDGE]"
 				" [--margin N] [--layer L]]"
