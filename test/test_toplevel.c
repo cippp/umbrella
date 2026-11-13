@@ -14,6 +14,7 @@
  *                 [--geometry X,Y,WxH]
  *                 [--decoration | --kde-decoration]
  *                 [--scale N] [--fractional-scale] [--shrink WxH]
+ *                 [--log-states]
  *
  * `--layer-shell` makes it a layer-shell surface instead of a toplevel: a
  * notification or a panel, not a window. `--anchor top-right --margin 24
@@ -70,6 +71,13 @@
  * toolkit does: scale 1.5 becomes a buffer scale of 2. Everything else this
  * client says stays in surface-local coordinates, which is what makes the two
  * different: `--size` and `--blur-region` do not change when the scale does.
+ *
+ * `--log-states` prints the tiled state of every configure it is sent
+ * (`fx-test: toplevel tiled top bottom left right`, or `... tiled none`), which
+ * is how a scenario hears what the compositor decided: a tiling compositor has
+ * to say so, and a client that rounds itself to its own grid (foot) only fills
+ * the box it is given when it was told. Nothing is printed without the flag, so
+ * the other scenarios' logs stay what they were.
  *
  * It exits on its own when the compositor goes away, so a scenario can kill the
  * compositor and be sure nothing is left behind.
@@ -146,6 +154,9 @@ struct client {
 	// client that does it on purpose (`--shrink WxH`)
 	int shrink_width;
 	int shrink_height;
+	// Prints the tiled state of each configure (`--log-states`): what the
+	// compositor says about the window, for the scenarios about that
+	bool log_states;
 	// The window box the client declares; the buffer may be bigger (a client
 	// side title bar in a subsurface) or the box may be an inset of it
 	struct rect geometry;
@@ -276,9 +287,47 @@ static const struct xdg_surface_listener xdg_surface_listener = {
 	.configure = handle_xdg_surface_configure,
 };
 
+/* The tiled edges of a configure, as the compositor said them. Printed rather
+ * than asserted here: the client does not know what the layout is, and a
+ * scenario that spawns it does. */
+static void log_toplevel_states(struct wl_array *states) {
+	bool top = false, bottom = false, left = false, right = false;
+
+	uint32_t *state;
+	wl_array_for_each(state, states) {
+		switch (*state) {
+		case XDG_TOPLEVEL_STATE_TILED_TOP:
+			top = true;
+			break;
+		case XDG_TOPLEVEL_STATE_TILED_BOTTOM:
+			bottom = true;
+			break;
+		case XDG_TOPLEVEL_STATE_TILED_LEFT:
+			left = true;
+			break;
+		case XDG_TOPLEVEL_STATE_TILED_RIGHT:
+			right = true;
+			break;
+		}
+	}
+
+	if (!top && !bottom && !left && !right) {
+		printf("fx-test: toplevel tiled none\n");
+	} else {
+		printf("fx-test: toplevel tiled%s%s%s%s\n",
+			top ? " top" : "", bottom ? " bottom" : "",
+			left ? " left" : "", right ? " right" : "");
+	}
+	fflush(stdout);
+}
+
 static void handle_toplevel_configure(void *data, struct xdg_toplevel *toplevel,
 		int32_t width, int32_t height, struct wl_array *states) {
 	struct client *client = data;
+
+	if (client->log_states) {
+		log_toplevel_states(states);
+	}
 	// The window this client draws is its own business: a shortcut of the size
 	// it was given, but never nothing
 	if (width > client->shrink_width) {
@@ -565,8 +614,12 @@ static void handle_global(void *data, struct wl_registry *registry, uint32_t nam
 		client->subcompositor = wl_registry_bind(registry, name,
 			&wl_subcompositor_interface, 1);
 	} else if (strcmp(interface, xdg_wm_base_interface.name) == 0) {
+		// Version 2 is where configure's `tiled_*` states appear: a client that
+		// binds version 1 is sent none of them, and a scenario about what the
+		// compositor says about a tiled window would hear nothing at all. No
+		// other event of this interface is needed, so the bind stops there
 		client->wm_base = wl_registry_bind(registry, name,
-			&xdg_wm_base_interface, 1);
+			&xdg_wm_base_interface, version < 2 ? version : 2);
 		xdg_wm_base_add_listener(client->wm_base, &wm_base_listener, client);
 	} else if (strcmp(interface, ext_background_effect_manager_v1_interface.name)
 			== 0) {
@@ -1074,6 +1127,8 @@ int main(int argc, char **argv) {
 				fprintf(stderr, "test-toplevel: --size wants WxH\n");
 				return 1;
 			}
+		} else if (strcmp(argv[i], "--log-states") == 0) {
+			client.log_states = true;
 		} else if (strcmp(argv[i], "--shrink") == 0 && i + 1 < argc) {
 			if (!parse_size(argv[++i], &client.shrink_width,
 					&client.shrink_height)) {
@@ -1198,7 +1253,7 @@ int main(int argc, char **argv) {
 				" [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]"
 				" [--subsurface WxH@X,Y:RRGGBB[AA]] [--geometry X,Y,WxH]"
 				" [--decoration | --kde-decoration]"
-				" [--scale N] [--fractional-scale]\n", argv[0]);
+				" [--scale N] [--fractional-scale] [--log-states]\n", argv[0]);
 			return 1;
 		}
 	}
