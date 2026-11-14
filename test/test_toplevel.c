@@ -131,6 +131,11 @@ struct rect {
 
 struct client {
 	const char *control_path;
+	// What the window says about itself: `--app-id`/`--title`, and the two
+	// commands that change them, because rules match on both and a title often
+	// arrives after the window does
+	const char *app_id;
+	const char *title;
 	struct wl_display *display;
 	struct wl_registry *registry;
 	struct wl_compositor *compositor;
@@ -1118,6 +1123,50 @@ static void handle_control_activate(struct control_client *control, int argc,
 	control_client_reply_ok(control, argv[0]);
 }
 
+/* `title <text>`: the window renames itself, which is what a rules scenario needs
+ * — a title often arrives after the window is on screen, and a rule that matches
+ * on one gets the second chance that arrival is. The buffer is drawn again because
+ * the title is applied by the commit, and the reply waits for that commit to land
+ * (a sync callback), not for a timer to say it might have. */
+static void handle_control_title(struct control_client *control, int argc,
+		char **argv, void *data) {
+	struct client *client = data;
+	char title[512] = {0};
+
+	if (argc < 2) {
+		control_client_reply_err(control, argv[0], "usage: title <text>");
+		return;
+	}
+	size_t len = 0;
+	for (int i = 1; i < argc; i++) {
+		int written = snprintf(title + len, sizeof(title) - len, "%s%s",
+			i > 1 ? " " : "", argv[i]);
+		if (written < 0 || (size_t)written >= sizeof(title) - len) {
+			control_client_reply_err(control, argv[0], "title too long");
+			return;
+		}
+		len += (size_t)written;
+	}
+	// Not kept: the array is this call's, and nothing after the first commit reads
+	// the field
+	xdg_toplevel_set_title(client->toplevel, title);
+	redraw_and_reply(client, argv[0]);
+}
+
+/* `app_id <id>`: the same, for the other half of what a rule matches on. */
+static void handle_control_app_id(struct control_client *control, int argc,
+		char **argv, void *data) {
+	struct client *client = data;
+
+	if (argc != 2) {
+		control_client_reply_err(control, argv[0], "usage: app_id <id>");
+		return;
+	}
+	client->app_id = argv[1];
+	xdg_toplevel_set_app_id(client->toplevel, argv[1]);
+	redraw_and_reply(client, argv[0]);
+}
+
 /* `commit`: another buffer of the same colour, which is what a scenario needs
  * when it wants the compositor to see a new frame of an unchanged state. */
 static void handle_control_commit(struct control_client *control, int argc,
@@ -1183,6 +1232,8 @@ int main(int argc, char **argv) {
 		.popup_width = DEFAULT_POPUP_WIDTH,
 		.popup_height = DEFAULT_POPUP_HEIGHT,
 		.popup_color = DEFAULT_POPUP_COLOR,
+		.app_id = "fx-test-toplevel",
+		.title = "test window",
 		.buffer_scale = 1,
 		.control_path = NULL,
 		.anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
@@ -1247,6 +1298,10 @@ int main(int argc, char **argv) {
 		} else if (strcmp(argv[i], "--fractional-scale") == 0) {
 			// The compositor decides, as it does for a real client
 			client.wants_fractional_scale = true;
+		} else if (strcmp(argv[i], "--app-id") == 0 && i + 1 < argc) {
+			client.app_id = argv[++i];
+		} else if (strcmp(argv[i], "--title") == 0 && i + 1 < argc) {
+			client.title = argv[++i];
 		} else if (strcmp(argv[i], "--control") == 0 && i + 1 < argc) {
 			client.control_path = argv[++i];
 		} else if (strcmp(argv[i], "--anchor") == 0 && i + 1 < argc) {
@@ -1426,8 +1481,8 @@ int main(int argc, char **argv) {
 			&client);
 		client.toplevel = xdg_surface_get_toplevel(client.xdg_surface);
 		xdg_toplevel_add_listener(client.toplevel, &toplevel_listener, &client);
-		xdg_toplevel_set_title(client.toplevel, "test window");
-		xdg_toplevel_set_app_id(client.toplevel, "fx-test-toplevel");
+		xdg_toplevel_set_title(client.toplevel, client.title);
+		xdg_toplevel_set_app_id(client.toplevel, client.app_id);
 
 		if (client.wants_decoration && client.decoration_manager != NULL) {
 			client.decoration =
@@ -1519,6 +1574,10 @@ int main(int argc, char **argv) {
 			handle_control_activate, &client);
 		control_client_add_command(client.control, "commit",
 			handle_control_commit, &client);
+		control_client_add_command(client.control, "title",
+			handle_control_title, &client);
+		control_client_add_command(client.control, "app_id",
+			handle_control_app_id, &client);
 	}
 	if (client.has_popup || client.has_toggle) {
 		if (pipe(signal_pipe) < 0) {
