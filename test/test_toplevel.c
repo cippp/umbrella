@@ -7,7 +7,8 @@
  *
  *   test-toplevel [--size WxH] [--color RRGGBB[AA]] [--toggle RRGGBB[AA]]
  *                 [--popup [--popup-toggle] [--popup-outside]
- *                  [--popup-color RRGGBB[AA]] [--popup-size WxH]]
+ *                  [--popup-color RRGGBB[AA]] [--popup-size WxH]
+ *                  [--submenu RRGGBB[AA]]]
  *                 [--layer-shell [--anchor EDGE] [--margin N] [--layer L]]
  *                 [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]
  *                 [--subsurface WxH@X,Y:RRGGBB[AA]]
@@ -226,6 +227,19 @@ struct client {
 	// backdrop a menu's own blur has to sample (dwl's --popup-outside)
 	bool popup_outside;
 
+	// A submenu: a popup whose parent is the popup, a level 2 menu. It is created
+	// once the popup has a configure, because it hangs off the popup's size
+	struct wl_surface *menu_surface;
+	struct xdg_surface *menu_xdg_surface;
+	struct xdg_popup *menu_popup;
+	uint32_t menu_color;
+	bool menu_has_alpha;
+	int menu_width;
+	int menu_height;
+	bool has_submenu;
+	bool menu_xdg_configured;
+	bool menu_configured;
+
 	// Server-side decorations. With `--decoration` the client asks through
 	// xdg-decoration and keeps its own frame until the compositor answers with
 	// the server side; with `--kde-decoration` it asks through the obsolete KDE
@@ -276,6 +290,7 @@ static void handle_sigusr1(int signal_number);
 static bool draw(struct client *client);
 static bool draw_popup(struct client *client);
 static void create_popup(struct client *client);
+static void create_submenu(struct client *client);
 
 static void handle_ping(void *data, struct xdg_wm_base *wm_base, uint32_t serial) {
 	xdg_wm_base_pong(wm_base, serial);
@@ -888,6 +903,103 @@ static void handle_popup_configure(void *data, struct xdg_popup *popup,
 	if (client->popup_xdg_configured) {
 		draw_popup(client);
 	}
+	// A submenu hangs off this popup's configured size
+	create_submenu(client);
+}
+
+/* The submenu is the same protocol dance one level down: its own surface, its
+ * own configure, the buffer after the ack. */
+static void draw_submenu(struct client *client);
+
+static void handle_submenu_xdg_surface_configure(void *data,
+		struct xdg_surface *surface, uint32_t serial) {
+	struct client *client = data;
+
+	xdg_surface_ack_configure(surface, serial);
+	client->menu_xdg_configured = true;
+	if (client->menu_configured) {
+		draw_submenu(client);
+	}
+}
+
+static const struct xdg_surface_listener submenu_xdg_surface_listener = {
+	.configure = handle_submenu_xdg_surface_configure,
+};
+
+static void handle_submenu_configure(void *data, struct xdg_popup *popup,
+		int32_t x, int32_t y, int32_t width, int32_t height) {
+	struct client *client = data;
+
+	if (width > 0 && height > 0) {
+		client->menu_width = width;
+		client->menu_height = height;
+	}
+	client->menu_configured = true;
+	if (client->menu_xdg_configured) {
+		draw_submenu(client);
+	}
+}
+
+static const struct xdg_popup_listener submenu_listener = {
+	.configure = handle_submenu_configure,
+};
+
+static void draw_submenu(struct client *client) {
+	if (!draw_solid(client, client->menu_surface, client->menu_width,
+			client->menu_height, client->menu_color,
+			client->menu_has_alpha)) {
+		return;
+	}
+}
+
+/* A level 2 menu: anchored to the popup's top-right corner with bottom-right
+ * gravity, so it appears attached to its right edge — dwl's `--submenu`. The
+ * parent is the popup's xdg_surface: the protocol allows a popup of a popup. */
+static void create_submenu(struct client *client) {
+	if (!client->has_submenu || client->menu_popup != NULL
+			|| client->popup == NULL) {
+		return;
+	}
+	struct xdg_positioner *positioner =
+		xdg_wm_base_create_positioner(client->wm_base);
+	client->menu_width = client->popup_width / 2;
+	client->menu_height = client->popup_height / 2;
+	xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_TOP_RIGHT);
+	xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+	xdg_positioner_set_anchor_rect(positioner, 0, 0, client->popup_width,
+		client->popup_height);
+	xdg_positioner_set_size(positioner, client->menu_width,
+		client->menu_height);
+
+	client->menu_surface = wl_compositor_create_surface(client->compositor);
+	client->menu_xdg_surface = xdg_wm_base_get_xdg_surface(client->wm_base,
+		client->menu_surface);
+	xdg_surface_add_listener(client->menu_xdg_surface,
+		&submenu_xdg_surface_listener, client);
+	client->menu_popup = xdg_surface_get_popup(client->menu_xdg_surface,
+		client->popup_xdg_surface, positioner);
+	xdg_popup_add_listener(client->menu_popup, &submenu_listener, client);
+	xdg_positioner_destroy(positioner);
+	// The first commit has no buffer, like the popup's: it asks for the
+	// configure the buffer waits for
+	wl_surface_commit(client->menu_surface);
+}
+
+static void destroy_submenu(struct client *client) {
+	if (client->menu_popup != NULL) {
+		xdg_popup_destroy(client->menu_popup);
+		client->menu_popup = NULL;
+	}
+	if (client->menu_xdg_surface != NULL) {
+		xdg_surface_destroy(client->menu_xdg_surface);
+		client->menu_xdg_surface = NULL;
+	}
+	if (client->menu_surface != NULL) {
+		wl_surface_destroy(client->menu_surface);
+		client->menu_surface = NULL;
+	}
+	client->menu_xdg_configured = false;
+	client->menu_configured = false;
 }
 
 static void handle_popup_done(void *data, struct xdg_popup *popup) {
@@ -920,6 +1032,9 @@ static bool draw_popup(struct client *client) {
  * objects, not mapped surfaces: closing it means destroying it, like a menu
  * that is dismissed. */
 static void destroy_popup(struct client *client) {
+	// The child goes before its parent: a popup of a destroyed popup has no
+	// parent to be placed against
+	destroy_submenu(client);
 	if (client->popup != NULL) {
 		xdg_popup_destroy(client->popup);
 		client->popup = NULL;
@@ -1345,6 +1460,16 @@ int main(int argc, char **argv) {
 			client.has_blur_region_toggle = true;
 			// The pipe and the loop poll are the ones the colour toggle uses
 			client.has_toggle = true;
+		} else if (strcmp(argv[i], "--submenu") == 0 && i + 1 < argc) {
+			// A submenu is a popup of the popup: asking for one asks for both
+			client.has_popup = true;
+			client.has_submenu = true;
+			if (!parse_color(argv[++i], &client.menu_color,
+					&client.menu_has_alpha)) {
+				fprintf(stderr, "test-toplevel: --submenu wants RRGGBB or"
+					" RRGGBBAA\n");
+				return 1;
+			}
 		} else if (strcmp(argv[i], "--popup-size") == 0 && i + 1 < argc) {
 			if (!parse_size(argv[++i], &client.popup_width,
 					&client.popup_height)) {
@@ -1374,7 +1499,8 @@ int main(int argc, char **argv) {
 			fprintf(stderr, "usage: %s [--size WxH] [--color RRGGBB[AA]]"
 				" [--shrink WxH] [--toggle RRGGBB[AA]] [--popup [--popup-toggle]"
 				" [--popup-outside] [--popup-color RRGGBB[AA]]"
-				" [--popup-size WxH]] [--layer-shell [--anchor EDGE]"
+				" [--popup-size WxH] [--submenu RRGGBB[AA]]]"
+				" [--layer-shell [--anchor EDGE]"
 				" [--margin N] [--layer L]]"
 				" [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]"
 				" [--subsurface WxH@X,Y:RRGGBB[AA]] [--geometry X,Y,WxH]"
