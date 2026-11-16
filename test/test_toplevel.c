@@ -185,6 +185,24 @@ struct client {
 	// has to be drawn with, and one that arrives earlier is drawn from already
 	bool mapped;
 
+	// The seat, and what the surface paints when it hears from it: a key press
+	// (`--key-color`) and a pointer button (`--click-color`) are input events
+	// arriving, and pixels are the only way a scenario can see one. The colours
+	// are also the answer to "does the input reach this surface": a surface that
+	// paints on a key is a surface the keyboard is on
+	struct wl_seat *seat;
+	struct wl_keyboard *keyboard;
+	struct wl_pointer *pointer;
+	uint32_t key_color;
+	bool key_has_alpha;
+	bool has_key_color;
+	uint32_t click_color;
+	bool click_has_alpha;
+	bool has_click_color;
+	// What a layer surface asks the compositor for: a launcher wants the
+	// keyboard to itself, a panel on demand only (`--keyboard-interactive`)
+	uint32_t keyboard_interactivity;
+
 	// A layer-shell surface instead of a toplevel, with where it goes
 	bool use_layer_shell;
 	// What a layer surface asks the compositor to reserve for it: -1 means "no
@@ -488,6 +506,157 @@ static bool draw(struct client *client) {
 		client->color, client->has_alpha);
 }
 
+/* --- the seat: what arrives when someone types or clicks ----------------- */
+
+/* The surface repaints itself in the colour of the input it just got. Both
+ * listeners only draw for a client that asked for the colour (`--key-color`,
+ * `--click-color`), so a scenario about something else sees no difference. */
+static void paint_input(struct client *client, uint32_t color, bool has_alpha) {
+	if (!client->mapped) {
+		return;
+	}
+	client->color = color;
+	client->has_alpha = has_alpha;
+	if (!draw(client)) {
+		fprintf(stderr, "test-toplevel: cannot create the buffer\n");
+		return;
+	}
+	wl_display_flush(client->display);
+}
+
+static void handle_keyboard_keymap(void *data, struct wl_keyboard *keyboard,
+		uint32_t format, int32_t fd, uint32_t size) {
+	// The client never maps a keycode itself: it only says that something was
+	// pressed, so the keymap the compositor sends is closed and forgotten
+	close(fd);
+}
+
+static void handle_keyboard_enter(void *data, struct wl_keyboard *keyboard,
+		uint32_t serial, struct wl_surface *surface, struct wl_array *keys) {
+}
+
+static void handle_keyboard_leave(void *data, struct wl_keyboard *keyboard,
+		uint32_t serial, struct wl_surface *surface) {
+}
+
+static void handle_keyboard_key(void *data, struct wl_keyboard *keyboard,
+		uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
+	struct client *client = data;
+
+	if (state != WL_KEYBOARD_KEY_STATE_PRESSED || !client->has_key_color) {
+		return;
+	}
+	paint_input(client, client->key_color, client->key_has_alpha);
+}
+
+static void handle_keyboard_modifiers(void *data,
+		struct wl_keyboard *keyboard, uint32_t serial, uint32_t mods_depressed,
+		uint32_t mods_latched, uint32_t mods_locked, uint32_t group) {
+}
+
+static void handle_keyboard_repeat_info(void *data,
+		struct wl_keyboard *keyboard, int32_t rate, int32_t delay) {
+}
+
+static const struct wl_keyboard_listener keyboard_listener = {
+	.keymap = handle_keyboard_keymap,
+	.enter = handle_keyboard_enter,
+	.leave = handle_keyboard_leave,
+	.key = handle_keyboard_key,
+	.modifiers = handle_keyboard_modifiers,
+	.repeat_info = handle_keyboard_repeat_info,
+};
+
+static void handle_pointer_enter(void *data, struct wl_pointer *pointer,
+		uint32_t serial, struct wl_surface *surface, wl_fixed_t sx,
+		wl_fixed_t sy) {
+}
+
+static void handle_pointer_leave(void *data, struct wl_pointer *pointer,
+		uint32_t serial, struct wl_surface *surface) {
+}
+
+static void handle_pointer_motion(void *data, struct wl_pointer *pointer,
+		uint32_t time, wl_fixed_t sx, wl_fixed_t sy) {
+}
+
+static void handle_pointer_button(void *data, struct wl_pointer *pointer,
+		uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
+	struct client *client = data;
+
+	if (state != WL_POINTER_BUTTON_STATE_PRESSED || !client->has_click_color) {
+		return;
+	}
+	paint_input(client, client->click_color, client->click_has_alpha);
+}
+
+static void handle_pointer_axis(void *data, struct wl_pointer *pointer,
+		uint32_t time, uint32_t axis, wl_fixed_t value) {
+}
+
+static void handle_pointer_frame(void *data, struct wl_pointer *pointer) {
+}
+
+static void handle_pointer_axis_source(void *data, struct wl_pointer *pointer,
+		uint32_t axis_source) {
+}
+
+static void handle_pointer_axis_stop(void *data, struct wl_pointer *pointer,
+		uint32_t time, uint32_t axis) {
+}
+
+static void handle_pointer_axis_discrete(void *data,
+		struct wl_pointer *pointer, uint32_t axis, int32_t discrete) {
+}
+
+static const struct wl_pointer_listener pointer_listener = {
+	.enter = handle_pointer_enter,
+	.leave = handle_pointer_leave,
+	.motion = handle_pointer_motion,
+	.button = handle_pointer_button,
+	.axis = handle_pointer_axis,
+	.frame = handle_pointer_frame,
+	.axis_source = handle_pointer_axis_source,
+	.axis_stop = handle_pointer_axis_stop,
+	.axis_discrete = handle_pointer_axis_discrete,
+};
+
+/* The compositor says what the seat can do, and the client asks for what it is
+ * told about: a wl_keyboard and a wl_pointer are what the events arrive on. */
+static void handle_seat_capabilities(void *data, struct wl_seat *seat,
+		uint32_t capabilities) {
+	struct client *client = data;
+
+	if ((capabilities & WL_SEAT_CAPABILITY_KEYBOARD) != 0) {
+		if (client->keyboard == NULL) {
+			client->keyboard = wl_seat_get_keyboard(seat);
+			wl_keyboard_add_listener(client->keyboard, &keyboard_listener,
+				client);
+		}
+	} else if (client->keyboard != NULL) {
+		wl_keyboard_release(client->keyboard);
+		client->keyboard = NULL;
+	}
+	if ((capabilities & WL_SEAT_CAPABILITY_POINTER) != 0) {
+		if (client->pointer == NULL) {
+			client->pointer = wl_seat_get_pointer(seat);
+			wl_pointer_add_listener(client->pointer, &pointer_listener, client);
+		}
+	} else if (client->pointer != NULL) {
+		wl_pointer_release(client->pointer);
+		client->pointer = NULL;
+	}
+}
+
+static void handle_seat_name(void *data, struct wl_seat *seat,
+		const char *name) {
+}
+
+static const struct wl_seat_listener seat_listener = {
+	.capabilities = handle_seat_capabilities,
+	.name = handle_seat_name,
+};
+
 /* The compositor answered with the server side, so it draws the frame: the
  * window gives up the one the scenario asked for with `--subsurface` and
  * `--geometry`. Both go: a leftover title bar would be a surface of a window that
@@ -681,6 +850,12 @@ static void handle_global(void *data, struct wl_registry *registry, uint32_t nam
 			org_kde_kwin_server_decoration_manager_interface.name) == 0) {
 		client->kde_decoration_manager = wl_registry_bind(registry, name,
 			&org_kde_kwin_server_decoration_manager_interface, 1);
+	} else if (strcmp(interface, wl_seat_interface.name) == 0) {
+		// 5 is where the pointer's frame and axis_source are, which is the
+		// newest event this client's listener has an answer for
+		client->seat = wl_registry_bind(registry, name, &wl_seat_interface,
+			version < 5 ? version : 5);
+		wl_seat_add_listener(client->seat, &seat_listener, client);
 	} else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
 		// 4 is where keyboard_interactivity comes from, which is the last
 		// version this client asks a question of
@@ -795,6 +970,21 @@ static bool parse_anchor(const char *value, uint32_t *anchor) {
 		*anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
 	} else if (strcmp(value, "right") == 0) {
 		*anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+	} else {
+		return false;
+	}
+	return true;
+}
+
+/* What a layer surface asks of the keyboard: `exclusive` is a launcher, which
+ * takes it as it opens, `on-demand` waits for a click, `none` is a panel */
+static bool parse_keyboard_interactivity(const char *value, uint32_t *out) {
+	if (strcmp(value, "none") == 0) {
+		*out = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE;
+	} else if (strcmp(value, "on-demand") == 0) {
+		*out = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND;
+	} else if (strcmp(value, "exclusive") == 0) {
+		*out = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE;
 	} else {
 		return false;
 	}
@@ -1354,6 +1544,8 @@ int main(int argc, char **argv) {
 		.anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
 			| ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT,
 		.layer = ZWLR_LAYER_SHELL_V1_LAYER_TOP,
+		.keyboard_interactivity =
+			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE,
 	};
 
 	for (int i = 1; i < argc; i++) {
@@ -1403,6 +1595,31 @@ int main(int argc, char **argv) {
 			}
 		} else if (strcmp(argv[i], "--layer-shell") == 0) {
 			client.use_layer_shell = true;
+		} else if (strcmp(argv[i], "--keyboard-interactive") == 0
+				&& i + 1 < argc) {
+			if (!parse_keyboard_interactivity(argv[++i],
+					&client.keyboard_interactivity)) {
+				fprintf(stderr, "test-toplevel: --keyboard-interactive wants"
+					" none|on-demand|exclusive\n");
+				return 1;
+			}
+		} else if (strcmp(argv[i], "--key-color") == 0 && i + 1 < argc) {
+			// The colour a key press paints: the input arriving, in pixels
+			if (!parse_color(argv[++i], &client.key_color,
+					&client.key_has_alpha)) {
+				fprintf(stderr, "test-toplevel: --key-color wants RRGGBB or"
+					" RRGGBBAA\n");
+				return 1;
+			}
+			client.has_key_color = true;
+		} else if (strcmp(argv[i], "--click-color") == 0 && i + 1 < argc) {
+			if (!parse_color(argv[++i], &client.click_color,
+					&client.click_has_alpha)) {
+				fprintf(stderr, "test-toplevel: --click-color wants RRGGBB or"
+					" RRGGBBAA\n");
+				return 1;
+			}
+			client.has_click_color = true;
 		} else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
 			client.buffer_scale = atoi(argv[++i]);
 			if (client.buffer_scale < 1) {
@@ -1501,7 +1718,9 @@ int main(int argc, char **argv) {
 				" [--popup-outside] [--popup-color RRGGBB[AA]]"
 				" [--popup-size WxH] [--submenu RRGGBB[AA]]]"
 				" [--layer-shell [--anchor EDGE]"
-				" [--margin N] [--layer L]]"
+				" [--margin N] [--layer L]"
+				" [--keyboard-interactive none|on-demand|exclusive]]"
+				" [--key-color RRGGBB[AA]] [--click-color RRGGBB[AA]]"
 				" [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]"
 				" [--subsurface WxH@X,Y:RRGGBB[AA]] [--geometry X,Y,WxH]"
 				" [--decoration | --kde-decoration]"
@@ -1595,7 +1814,7 @@ int main(int argc, char **argv) {
 		zwlr_layer_surface_v1_set_exclusive_zone(client.layer_surface,
 			client.exclusive_zone);
 		zwlr_layer_surface_v1_set_keyboard_interactivity(client.layer_surface,
-			ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+			client.keyboard_interactivity);
 
 		// The first commit has no buffer: it is what gets the configure, and
 		// the protocol wants one before the first buffer
