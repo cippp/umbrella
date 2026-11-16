@@ -108,6 +108,7 @@
 #include "fractional-scale-v1-client-protocol.h"
 #include "server-decoration-client-protocol.h"
 #include "text-input-unstable-v3-client-protocol.h"
+#include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "xdg-activation-v1-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
@@ -145,6 +146,13 @@ struct second_window {
 	bool has_alpha;
 	bool configured;
 	bool has_window;
+	// `--second-size`: its own size, which is what a dialog asks for (otherwise
+	// it is as large as the window that opened it)
+	bool has_size;
+	// `--second-dialog`: it is a dialog of the first window
+	// (`set_transient_for`), which is how a toolkit opens a question about a
+	// window it already has
+	bool dialog;
 };
 
 struct client {
@@ -246,6 +254,15 @@ struct client {
 	bool wants_text_input;
 	struct zwp_text_input_manager_v3 *text_input_manager;
 	struct zwp_text_input_v3 *text_input;
+
+	// The window's size is its own (`--fixed`): `min_size == max_size`, which is
+	// how a toolkit says a window has one size
+	bool fixed_size;
+
+	// `--list-toplevels`: this client is a bar, and it prints the windows the
+	// compositor has (foreign-toplevel-management) instead of drawing one
+	bool list_toplevels;
+	struct zwlr_foreign_toplevel_manager_v1 *toplevel_manager;
 
 	// A clipboard source of this client's own (the `copy` command): the way a
 	// terminal copies, through wl_data_device and not through a clipboard
@@ -622,8 +639,10 @@ static bool create_second_window(struct client *client) {
 	if (second->has_window) {
 		return true;
 	}
-	second->width = client->width;
-	second->height = client->height;
+	if (!second->has_size) {
+		second->width = client->width;
+		second->height = client->height;
+	}
 	second->surface = wl_compositor_create_surface(client->compositor);
 	second->xdg_surface = xdg_wm_base_get_xdg_surface(client->wm_base,
 		second->surface);
@@ -635,11 +654,168 @@ static bool create_second_window(struct client *client) {
 	// The same program, so the same app_id; the title says which window it is
 	xdg_toplevel_set_app_id(second->toplevel, client->app_id);
 	xdg_toplevel_set_title(second->toplevel, "second");
+	if (second->dialog) {
+		// A dialog of the first window: the compositor has to keep it over the
+		// window that asked, and out of the layout
+		xdg_toplevel_set_parent(second->toplevel, client->toplevel);
+	}
 	second->has_window = true;
 	// The first commit has no buffer: it is what asks for the configure
 	wl_surface_commit(second->surface);
 	return true;
 }
+
+/* --- the list a bar reads (`--list-toplevels`) ---------------------------- */
+
+/* A bar's half of foreign-toplevel-management: the compositor hands over one
+ * handle per window, and this client prints what each one says. A taskbar draws
+ * a button per handle from these events — the name, whether it is the window in
+ * use, fullscreen, maximized, and which screen it is on — so a list that never
+ * arrives is a bar with nothing on it, and the log is the only place that shows
+ * the difference.
+ *
+ * Every line is `fx-test: toplevel <n> <what> ...`, numbered in the order the
+ * handles arrived: an event names its handle by that number, which is the only
+ * identity a scenario can follow from one line to the next. */
+struct toplevel_entry {
+	struct zwlr_foreign_toplevel_handle_v1 *handle;
+	int index;
+	struct wl_list link;
+};
+
+static int toplevel_count;
+static struct wl_list toplevels = { .prev = &toplevels, .next = &toplevels };
+
+static void toplevel_print(struct toplevel_entry *entry, const char *what,
+		const char *value) {
+	printf("fx-test: toplevel %d %s%s%s\n", entry->index, what,
+		value != NULL ? " " : "", value != NULL ? value : "");
+	fflush(stdout);
+}
+
+static void handle_toplevel_title(void *data,
+		struct zwlr_foreign_toplevel_handle_v1 *handle, const char *title) {
+	toplevel_print(data, "title", title);
+}
+
+static void handle_toplevel_app_id(void *data,
+		struct zwlr_foreign_toplevel_handle_v1 *handle, const char *app_id) {
+	toplevel_print(data, "app_id", app_id);
+}
+
+/* The state arrives as the whole set every time, so what is printed is the list
+ * of bits: `state activated`, `state fullscreen`, `state none`. `minimized` is
+ * not in this compositor's vocabulary and never appears. */
+static void handle_toplevel_state(void *data,
+		struct zwlr_foreign_toplevel_handle_v1 *handle, struct wl_array *state) {
+	struct toplevel_entry *entry = data;
+	uint32_t *bit;
+	bool any = false;
+	char line[128] = "";
+
+	wl_array_for_each(bit, state) {
+		const char *name = NULL;
+		switch (*bit) {
+		case ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MAXIMIZED:
+			name = "maximized";
+			break;
+		case ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED:
+			name = "activated";
+			break;
+		case ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_FULLSCREEN:
+			name = "fullscreen";
+			break;
+		default:
+			break;
+		}
+		if (name == NULL) {
+			continue;
+		}
+		if (any) {
+			strncat(line, " ", sizeof(line) - strlen(line) - 1);
+		}
+		strncat(line, name, sizeof(line) - strlen(line) - 1);
+		any = true;
+	}
+	toplevel_print(entry, "state", any ? line : "none");
+}
+
+static void handle_toplevel_output_enter(void *data,
+		struct zwlr_foreign_toplevel_handle_v1 *handle,
+		struct wl_output *output) {
+	toplevel_print(data, "output", "enter");
+}
+
+static void handle_toplevel_output_leave(void *data,
+		struct zwlr_foreign_toplevel_handle_v1 *handle,
+		struct wl_output *output) {
+	toplevel_print(data, "output", "leave");
+}
+
+static void handle_toplevel_closed(void *data,
+		struct zwlr_foreign_toplevel_handle_v1 *handle) {
+	struct toplevel_entry *entry = data;
+
+	toplevel_print(entry, "closed", NULL);
+	zwlr_foreign_toplevel_handle_v1_destroy(handle);
+	wl_list_remove(&entry->link);
+	free(entry);
+}
+
+/* Version 3 ends a batch of events with `done`: a bar that waited for it would
+ * draw once per window instead of once per event. The protocol needs an answer
+ * for it either way — a listener that is NULL is an error libwayland prints and
+ * the connection dies on, which is what happened before this was here. */
+static void handle_toplevel_done(void *data,
+		struct zwlr_foreign_toplevel_handle_v1 *handle) {
+	toplevel_print(data, "done", NULL);
+}
+
+/* The parent a dialog was opened from, as another entry of the list: a taskbar
+ * groups a window with the one it belongs to by it */
+static void handle_toplevel_parent(void *data,
+		struct zwlr_foreign_toplevel_handle_v1 *handle,
+		struct zwlr_foreign_toplevel_handle_v1 *parent) {
+	toplevel_print(data, "parent", parent != NULL ? "set" : "none");
+}
+
+static const struct zwlr_foreign_toplevel_handle_v1_listener
+		toplevel_handle_listener = {
+	.title = handle_toplevel_title,
+	.app_id = handle_toplevel_app_id,
+	.output_enter = handle_toplevel_output_enter,
+	.output_leave = handle_toplevel_output_leave,
+	.state = handle_toplevel_state,
+	.closed = handle_toplevel_closed,
+	.parent = handle_toplevel_parent,
+	.done = handle_toplevel_done,
+};
+
+static void handle_toplevel_manager_toplevel(void *data,
+		struct zwlr_foreign_toplevel_manager_v1 *manager,
+		struct zwlr_foreign_toplevel_handle_v1 *handle) {
+	struct toplevel_entry *entry = calloc(1, sizeof(*entry));
+	if (entry == NULL) {
+		return;
+	}
+	entry->handle = handle;
+	entry->index = ++toplevel_count;
+	wl_list_insert(&toplevels, &entry->link);
+	zwlr_foreign_toplevel_handle_v1_add_listener(handle,
+		&toplevel_handle_listener, entry);
+}
+
+static void handle_toplevel_manager_finished(void *data,
+		struct zwlr_foreign_toplevel_manager_v1 *manager) {
+	printf("fx-test: toplevel list finished\n");
+	fflush(stdout);
+}
+
+static const struct zwlr_foreign_toplevel_manager_v1_listener
+		toplevel_manager_listener = {
+	.toplevel = handle_toplevel_manager_toplevel,
+	.finished = handle_toplevel_manager_finished,
+};
 
 /* --- text input: which of this client's surfaces has the keyboard ------- */
 
@@ -1128,6 +1304,16 @@ static void handle_global(void *data, struct wl_registry *registry, uint32_t nam
 		client->text_input_manager = wl_registry_bind(registry, name,
 			&zwp_text_input_manager_v3_interface, 1);
 		maybe_create_text_input(client);
+	} else if (strcmp(interface,
+			zwlr_foreign_toplevel_manager_v1_interface.name) == 0
+			&& client->list_toplevels) {
+		// 3 is where `parent` and the per-handle `done` come from, which is the
+		// list a bar asks for
+		client->toplevel_manager = wl_registry_bind(registry, name,
+			&zwlr_foreign_toplevel_manager_v1_interface,
+			version < 3 ? version : 3);
+		zwlr_foreign_toplevel_manager_v1_add_listener(
+			client->toplevel_manager, &toplevel_manager_listener, client);
 	} else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
 		// 4 is where keyboard_interactivity comes from, which is the last
 		// version this client asks a question of
@@ -2046,6 +2232,27 @@ int main(int argc, char **argv) {
 					" or RRGGBBAA\n");
 				return 1;
 			}
+		} else if (strcmp(argv[i], "--second-size") == 0 && i + 1 < argc) {
+			// The dialog's own size: a prompt is not as large as the window it
+			// is about
+			if (!parse_size(argv[++i], &client.second.width,
+					&client.second.height)) {
+				fprintf(stderr, "test-toplevel: --second-size wants WxH\n");
+				return 1;
+			}
+			client.second.has_size = true;
+		} else if (strcmp(argv[i], "--second-dialog") == 0) {
+			// The second window is a dialog of the first: `set_transient_for`,
+			// which is a window a program opened for one it already has
+			client.second.dialog = true;
+		} else if (strcmp(argv[i], "--list-toplevels") == 0) {
+			// A bar: no window of its own, only the list of everybody's
+			client.list_toplevels = true;
+		} else if (strcmp(argv[i], "--fixed") == 0) {
+			// A window whose size is its own: `min_size == max_size`, which is
+			// what a toolkit sets on a window that has one size (gcr's password
+			// prompt is one of them)
+			client.fixed_size = true;
 		} else if (strcmp(argv[i], "--keyboard-interactive") == 0
 				&& i + 1 < argc) {
 			if (!parse_keyboard_interactivity(argv[++i],
@@ -2193,7 +2400,9 @@ int main(int argc, char **argv) {
 				" [--layer-popup [--layer-popup-color RRGGBB[AA]]"
 				" [--layer-popup-size WxH]]]"
 				" [--key-color RRGGBB[AA]] [--click-color RRGGBB[AA]]"
-				" [--text-input] [--second-window RRGGBB[AA]]"
+				" [--text-input]"
+				" [--second-window RRGGBB[AA] [--second-size WxH]"
+				" [--second-dialog]] [--fixed]"
 				" [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]"
 				" [--subsurface WxH@X,Y:RRGGBB[AA]] [--geometry X,Y,WxH]"
 				" [--decoration | --kde-decoration]"
@@ -2226,6 +2435,12 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 
+	if (client.list_toplevels) {
+		// A bar is the list, not a window: nothing of the surface and the
+		// toplevel below is made, and the loop at the end reads the events of
+		// the handles, which is what a taskbar does
+		goto read_the_list;
+	}
 	client.surface = wl_compositor_create_surface(client.compositor);
 	if (client.has_subsurface) {
 		if (client.subcompositor == NULL) {
@@ -2305,6 +2520,14 @@ int main(int argc, char **argv) {
 		xdg_toplevel_add_listener(client.toplevel, &toplevel_listener, &client);
 		xdg_toplevel_set_title(client.toplevel, client.title);
 		xdg_toplevel_set_app_id(client.toplevel, client.app_id);
+		if (client.fixed_size) {
+			// One size, and it is not a layout's to change: the two hints a
+			// toolkit sets on a window that has one (gcr's prompt is one)
+			xdg_toplevel_set_min_size(client.toplevel, client.width,
+				client.height);
+			xdg_toplevel_set_max_size(client.toplevel, client.width,
+				client.height);
+		}
 
 		if (client.wants_decoration && client.decoration_manager != NULL) {
 			client.decoration =
@@ -2427,6 +2650,7 @@ int main(int argc, char **argv) {
 		sigaction(SIGUSR1, &sa, NULL);
 	}
 
+read_the_list:
 	// Stay connected: a scenario needs a mapped window, not a client that quits
 	while (true) {
 		// A negative fd is ignored by poll, so the array can be fixed-size and

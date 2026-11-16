@@ -199,6 +199,26 @@ class Compositor:
         ever show a complete frame."""
         return self._dump("dump_partial", output)
 
+    def wait_mapped(self, id, timeout=20):
+        """Waits for a window, including one that does not exist yet.
+
+        `wait_mapped` refuses an id the compositor has never heard of, and a
+        second window of a client is made by the client's own connection a moment
+        after the command that asked for it: on a loaded machine the channel gets
+        there first, and a scenario that calls `ok("wait_mapped 2")` fails with
+        "no client 2" instead of waiting.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                return self.ok("wait_mapped %d" % id)
+            except ScenarioError as error:
+                if ("no client %d" % id) not in str(error):
+                    raise
+                if time.monotonic() > deadline:
+                    raise
+            time.sleep(0.01)
+
     def log_tail(self):
         try:
             with open(self.log_path, "rb") as f:

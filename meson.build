@@ -135,6 +135,23 @@ layer_shell_private_code = custom_target(
 	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+# wlr-foreign-toplevel-management is wlroots' own protocol too (the XML is the
+# one its build tree carries, copied here like layer-shell's): a bar reads the
+# list of windows through it, and this client is the bar a scenario can run
+foreign_toplevel_xml = files('protocols/wlr-foreign-toplevel-management-unstable-v1.xml')
+foreign_toplevel_client_header = custom_target(
+	'wlr-foreign-toplevel-client-header',
+	input: foreign_toplevel_xml,
+	output: 'wlr-foreign-toplevel-management-unstable-v1-client-protocol.h',
+	command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+foreign_toplevel_private_code = custom_target(
+	'wlr-foreign-toplevel-private-code',
+	input: foreign_toplevel_xml,
+	output: 'wlr-foreign-toplevel-management-unstable-v1-protocol.c',
+	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
 # The two decoration protocols, client side only: the compositor's half is in
 # wlroots (`wlr_xdg_decoration_v1`, `wlr_server_decoration`), while a client that
 # asks for server-side decorations has to speak the protocol itself. xdg-decoration
@@ -218,6 +235,8 @@ test_toplevel = executable(
 		kde_decoration_private_code,
 		text_input_client_header,
 		text_input_private_code,
+		foreign_toplevel_client_header,
+		foreign_toplevel_private_code,
 	],
 	dependencies: [wayland_client_dep, control_client_dep],
 )
