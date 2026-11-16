@@ -259,6 +259,11 @@ struct client {
 	// how a toolkit says a window has one size
 	bool fixed_size;
 
+	// `--maximize-early`: the request goes out before the first commit, which is
+	// what GTK does with a window the session saved maximized and what took the
+	// compositor down when it answered with a configure
+	bool maximize_early;
+
 	// `--list-toplevels`: this client is a bar, and it prints the windows the
 	// compositor has (foreign-toplevel-management) instead of drawing one
 	bool list_toplevels;
@@ -2248,6 +2253,8 @@ int main(int argc, char **argv) {
 		} else if (strcmp(argv[i], "--list-toplevels") == 0) {
 			// A bar: no window of its own, only the list of everybody's
 			client.list_toplevels = true;
+		} else if (strcmp(argv[i], "--maximize-early") == 0) {
+			client.maximize_early = true;
 		} else if (strcmp(argv[i], "--fixed") == 0) {
 			// A window whose size is its own: `min_size == max_size`, which is
 			// what a toolkit sets on a window that has one size (gcr's password
@@ -2529,6 +2536,10 @@ int main(int argc, char **argv) {
 				client.height);
 		}
 
+		if (client.maximize_early) {
+			// Before the first commit, so the surface is not initialized yet
+			xdg_toplevel_set_maximized(client.toplevel);
+		}
 		if (client.wants_decoration && client.decoration_manager != NULL) {
 			client.decoration =
 				zxdg_decoration_manager_v1_get_toplevel_decoration(
