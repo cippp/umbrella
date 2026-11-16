@@ -107,6 +107,7 @@
 #include "ext-background-effect-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
 #include "server-decoration-client-protocol.h"
+#include "text-input-unstable-v3-client-protocol.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "xdg-activation-v1-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
@@ -129,6 +130,22 @@ struct rect {
 	int x, y, width, height;
 };
 
+
+/* A second window of the same program (`--second-window`, made on demand by the
+ * `second` command). Two surfaces, one wl_client: what a compositor has to move
+ * the keyboard and the client's text input between, and the one thing a
+ * fixture with a single window per process cannot say anything about. */
+struct second_window {
+	struct wl_surface *surface;
+	struct xdg_surface *xdg_surface;
+	struct xdg_toplevel *toplevel;
+	int width;
+	int height;
+	uint32_t color;
+	bool has_alpha;
+	bool configured;
+	bool has_window;
+};
 
 struct client {
 	const char *control_path;
@@ -216,6 +233,19 @@ struct client {
 	bool has_layer_popup;
 	bool panel_xdg_configured;
 	bool panel_configured;
+
+	// The second window of this program (`--second-window`), and whether the
+	// client was asked for one at all
+	struct second_window second;
+
+	// The client speaks text-input-v3 (`--text-input`): the compositor tells
+	// each field which surface the keyboard is on, and a program with two
+	// windows has one field that moves from one to the other. Both events are
+	// printed, since the order is the protocol's own requirement and only the
+	// client can see it
+	bool wants_text_input;
+	struct zwp_text_input_manager_v3 *text_input_manager;
+	struct zwp_text_input_v3 *text_input;
 
 	// A layer-shell surface instead of a toplevel, with where it goes
 	bool use_layer_shell;
@@ -518,6 +548,152 @@ static bool draw_solid(struct client *client, struct wl_surface *surface,
 static bool draw(struct client *client) {
 	return draw_solid(client, client->surface, client->width, client->height,
 		client->color, client->has_alpha);
+}
+
+/* --- a second window of the same program (`--second-window`) ------------- */
+
+/* Its own configure: the box is whatever the compositor says, since this client
+ * does not know the layout, and the buffer follows the ack. */
+static void handle_second_xdg_configure(void *data, struct xdg_surface *surface,
+		uint32_t serial) {
+	struct client *client = data;
+	struct second_window *second = &client->second;
+
+	xdg_surface_ack_configure(surface, serial);
+	second->configured = true;
+	if (!draw_solid(client, second->surface, second->width, second->height,
+			second->color, second->has_alpha)) {
+		fprintf(stderr, "test-toplevel: cannot create the second window's "
+			"buffer\n");
+	}
+}
+
+static const struct xdg_surface_listener second_xdg_surface_listener = {
+	.configure = handle_second_xdg_configure,
+};
+
+static void handle_second_toplevel_configure(void *data,
+		struct xdg_toplevel *toplevel, int32_t width, int32_t height,
+		struct wl_array *states) {
+	struct client *client = data;
+
+	// 0 means "you choose", and the window's own size is the answer
+	if (width > 0 && height > 0) {
+		client->second.width = width;
+		client->second.height = height;
+	}
+}
+
+static void handle_second_toplevel_close(void *data,
+		struct xdg_toplevel *toplevel) {
+}
+
+static void handle_second_toplevel_bounds(void *data,
+		struct xdg_toplevel *toplevel, int32_t width, int32_t height) {
+}
+
+static void handle_second_toplevel_wm_capabilities(void *data,
+		struct xdg_toplevel *toplevel, struct wl_array *capabilities) {
+}
+
+static const struct xdg_toplevel_listener second_toplevel_listener = {
+	.configure = handle_second_toplevel_configure,
+	.close = handle_second_toplevel_close,
+	.configure_bounds = handle_second_toplevel_bounds,
+	.wm_capabilities = handle_second_toplevel_wm_capabilities,
+};
+
+/* The second window is a toplevel of the same connection, made after the first
+ * one is mapped: it is the same program opening a second window (a menu item
+ * that opens a dialog), not another process. */
+static bool create_second_window(struct client *client) {
+	struct second_window *second = &client->second;
+
+	if (second->has_window) {
+		return true;
+	}
+	second->width = client->width;
+	second->height = client->height;
+	second->surface = wl_compositor_create_surface(client->compositor);
+	second->xdg_surface = xdg_wm_base_get_xdg_surface(client->wm_base,
+		second->surface);
+	xdg_surface_add_listener(second->xdg_surface,
+		&second_xdg_surface_listener, client);
+	second->toplevel = xdg_surface_get_toplevel(second->xdg_surface);
+	xdg_toplevel_add_listener(second->toplevel, &second_toplevel_listener,
+		client);
+	// The same program, so the same app_id; the title says which window it is
+	xdg_toplevel_set_app_id(second->toplevel, client->app_id);
+	xdg_toplevel_set_title(second->toplevel, "second");
+	second->has_window = true;
+	// The first commit has no buffer: it is what asks for the configure
+	wl_surface_commit(second->surface);
+	return true;
+}
+
+/* --- text input: which of this client's surfaces has the keyboard ------- */
+
+/* A field belongs to the client, not to a surface: a program with two windows
+ * has one text input, and the compositor moves it as the focus goes. `leave`
+ * before `enter` is the protocol's requirement — a client that is told to enter
+ * a second surface while it is still on the first has two of them — and only
+ * the client can see it, so both are printed. */
+static void handle_text_input_enter(void *data,
+		struct zwp_text_input_v3 *text_input, struct wl_surface *surface) {
+	(void)data;
+	(void)text_input;
+	(void)surface;
+	printf("fx-test: text input enter\n");
+	fflush(stdout);
+}
+
+static void handle_text_input_leave(void *data,
+		struct zwp_text_input_v3 *text_input, struct wl_surface *surface) {
+	(void)data;
+	(void)text_input;
+	(void)surface;
+	printf("fx-test: text input leave\n");
+	fflush(stdout);
+}
+
+static void handle_text_input_preedit_string(void *data,
+		struct zwp_text_input_v3 *text_input, const char *text,
+		int32_t cursor_begin, int32_t cursor_end) {
+}
+
+static void handle_text_input_commit_string(void *data,
+		struct zwp_text_input_v3 *text_input, const char *text) {
+}
+
+static void handle_text_input_delete_surrounding_text(void *data,
+		struct zwp_text_input_v3 *text_input, uint32_t before_length,
+		uint32_t after_length) {
+}
+
+static void handle_text_input_done(void *data,
+		struct zwp_text_input_v3 *text_input, uint32_t serial) {
+}
+
+static const struct zwp_text_input_v3_listener text_input_listener = {
+	.enter = handle_text_input_enter,
+	.leave = handle_text_input_leave,
+	.preedit_string = handle_text_input_preedit_string,
+	.commit_string = handle_text_input_commit_string,
+	.delete_surrounding_text = handle_text_input_delete_surrounding_text,
+	.done = handle_text_input_done,
+};
+
+/* Needs the manager and the seat, and neither order is promised by the
+ * registry, so both bindings ask for it. */
+static void maybe_create_text_input(struct client *client) {
+	if (!client->wants_text_input || client->text_input != NULL
+			|| client->text_input_manager == NULL || client->seat == NULL) {
+		return;
+	}
+	client->text_input = zwp_text_input_manager_v3_get_text_input(
+		client->text_input_manager, client->seat);
+	zwp_text_input_v3_add_listener(client->text_input, &text_input_listener,
+		client);
 }
 
 /* --- the seat: what arrives when someone types or clicks ----------------- */
@@ -870,6 +1046,13 @@ static void handle_global(void *data, struct wl_registry *registry, uint32_t nam
 		client->seat = wl_registry_bind(registry, name, &wl_seat_interface,
 			version < 5 ? version : 5);
 		wl_seat_add_listener(client->seat, &seat_listener, client);
+		maybe_create_text_input(client);
+	} else if (strcmp(interface, zwp_text_input_manager_v3_interface.name) == 0) {
+		// One version of the protocol, and this client only listens: it has no
+		// input method to send anything with
+		client->text_input_manager = wl_registry_bind(registry, name,
+			&zwp_text_input_manager_v3_interface, 1);
+		maybe_create_text_input(client);
 	} else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
 		// 4 is where keyboard_interactivity comes from, which is the last
 		// version this client asks a question of
@@ -1443,6 +1626,26 @@ static void handle_control_popup(struct control_client *control, int argc,
 	control_client_reply_ok(control, argv[0]);
 }
 
+/* `second`: the same program opens a second window, as a menu item does. The
+ * reply says the surface exists; a scenario waits for the compositor to map it
+ * (`wait_mapped`), since the configure is a roundtrip of its own. */
+static void handle_control_second(struct control_client *control, int argc,
+		char **argv, void *data) {
+	struct client *client = data;
+
+	if (argc != 1) {
+		control_client_reply_err(control, argv[0], "usage: %s", argv[0]);
+		return;
+	}
+	if (!client->second.has_window && !create_second_window(client)) {
+		control_client_reply_err(control, argv[0],
+			"cannot create the second window");
+		return;
+	}
+	wl_display_flush(client->display);
+	control_client_reply_ok(control, argv[0]);
+}
+
 /* `fullscreen on|off`: the window asks the compositor for the state itself, the
  * way a video player does, instead of a keybinding doing it from outside. The
  * answer is a configure, so the reply says the request went out and a scenario
@@ -1701,6 +1904,19 @@ int main(int argc, char **argv) {
 			}
 		} else if (strcmp(argv[i], "--layer-shell") == 0) {
 			client.use_layer_shell = true;
+		} else if (strcmp(argv[i], "--text-input") == 0) {
+			// A field of this client, to be told which surface has the keyboard
+			client.wants_text_input = true;
+		} else if (strcmp(argv[i], "--second-window") == 0
+				&& i + 1 < argc) {
+			// A second window of the same connection, made by the `second`
+			// command; the colour is what tells it from the first one
+			if (!parse_color(argv[++i], &client.second.color,
+					&client.second.has_alpha)) {
+				fprintf(stderr, "test-toplevel: --second-window wants RRGGBB"
+					" or RRGGBBAA\n");
+				return 1;
+			}
 		} else if (strcmp(argv[i], "--keyboard-interactive") == 0
 				&& i + 1 < argc) {
 			if (!parse_keyboard_interactivity(argv[++i],
@@ -1848,6 +2064,7 @@ int main(int argc, char **argv) {
 				" [--layer-popup [--layer-popup-color RRGGBB[AA]]"
 				" [--layer-popup-size WxH]]]"
 				" [--key-color RRGGBB[AA]] [--click-color RRGGBB[AA]]"
+				" [--text-input] [--second-window RRGGBB[AA]]"
 				" [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]"
 				" [--subsurface WxH@X,Y:RRGGBB[AA]] [--geometry X,Y,WxH]"
 				" [--decoration | --kde-decoration]"
@@ -2047,6 +2264,8 @@ int main(int argc, char **argv) {
 			handle_control_region, &client);
 		control_client_add_command(client.control, "popup",
 			handle_control_popup, &client);
+		control_client_add_command(client.control, "second",
+			handle_control_second, &client);
 		control_client_add_command(client.control, "fullscreen",
 			handle_control_fullscreen, &client);
 		control_client_add_command(client.control, "maximize",

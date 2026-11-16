@@ -167,6 +167,25 @@ kde_decoration_private_code = custom_target(
 	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+# text-input-v3 is upstream and unstable, client side only again: wlroots has the
+# server half (`wlr_text_input_v3`), and the test client binds it so that a
+# compositor's enter/leave for a field can be exercised at all. It needs no input
+# method: the protocol's job here is that a client is *told* which of its
+# surfaces the keyboard is on.
+text_input_xml = wl_protocol_dir / 'unstable/text-input/text-input-unstable-v3.xml'
+text_input_client_header = custom_target(
+	'text-input-v3-client-header',
+	input: text_input_xml,
+	output: 'text-input-unstable-v3-client-protocol.h',
+	command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+text_input_private_code = custom_target(
+	'text-input-v3-private-code',
+	input: text_input_xml,
+	output: 'text-input-unstable-v3-protocol.c',
+	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
 # The control channel is built and tested before there is a compositor to run
 # it in: it only needs wayland-server, and the test talks to it over its socket
 # (docs/plan-fx-test.md F2).
@@ -197,6 +216,8 @@ test_toplevel = executable(
 		decoration_private_code,
 		kde_decoration_client_header,
 		kde_decoration_private_code,
+		text_input_client_header,
+		text_input_private_code,
 	],
 	dependencies: [wayland_client_dep, control_client_dep],
 )
