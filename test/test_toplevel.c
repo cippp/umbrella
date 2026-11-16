@@ -203,6 +203,20 @@ struct client {
 	// keyboard to itself, a panel on demand only (`--keyboard-interactive`)
 	uint32_t keyboard_interactivity;
 
+	// A menu of the panel (`--layer-popup`): an xdg popup whose parent is the
+	// *layer* surface, which is what `zwlr_layer_surface_v1.get_popup` is for. A
+	// bar's context menu is this, and it is not the same code path as a window's
+	struct wl_surface *panel_surface;
+	struct xdg_surface *panel_xdg_surface;
+	struct xdg_popup *panel_popup;
+	uint32_t panel_color;
+	bool panel_has_alpha;
+	int panel_width;
+	int panel_height;
+	bool has_layer_popup;
+	bool panel_xdg_configured;
+	bool panel_configured;
+
 	// A layer-shell surface instead of a toplevel, with where it goes
 	bool use_layer_shell;
 	// What a layer surface asks the compositor to reserve for it: -1 means "no
@@ -1218,6 +1232,97 @@ static bool draw_popup(struct client *client) {
 	return true;
 }
 
+/* --- the panel's menu: a popup of a layer surface ------------------------- */
+
+/* Both configures have to arrive before the buffer: the xdg surface's ack, and
+ * the positioner's answer with the place and the size the compositor gave the
+ * popup. */
+static bool draw_panel_popup(struct client *client);
+
+static void handle_panel_xdg_surface_configure(void *data,
+		struct xdg_surface *surface, uint32_t serial) {
+	struct client *client = data;
+
+	xdg_surface_ack_configure(surface, serial);
+	client->panel_xdg_configured = true;
+	if (client->panel_configured) {
+		draw_panel_popup(client);
+	}
+}
+
+static const struct xdg_surface_listener panel_xdg_surface_listener = {
+	.configure = handle_panel_xdg_surface_configure,
+};
+
+static void handle_panel_popup_configure(void *data, struct xdg_popup *popup,
+		int32_t x, int32_t y, int32_t width, int32_t height) {
+	struct client *client = data;
+
+	if (width > 0 && height > 0) {
+		client->panel_width = width;
+		client->panel_height = height;
+	}
+	client->panel_configured = true;
+	if (client->panel_xdg_configured) {
+		draw_panel_popup(client);
+	}
+}
+
+static void handle_panel_popup_done(void *data, struct xdg_popup *popup) {
+}
+
+static const struct xdg_popup_listener panel_popup_listener = {
+	.configure = handle_panel_popup_configure,
+	.popup_done = handle_panel_popup_done,
+};
+
+static bool draw_panel_popup(struct client *client) {
+	return draw_solid(client, client->panel_surface, client->panel_width,
+		client->panel_height, client->panel_color,
+		client->panel_has_alpha);
+}
+
+/* The menu of a panel, like a bar's context menu: the parent is the layer
+ * surface, and the popup object reaches it through the layer surface's own
+ * `get_popup` — `xdg_surface.get_popup` is given no parent for it, since a layer
+ * surface is not one. The positioner anchors it to the panel's bottom-left
+ * corner, so it hangs below the bar. */
+static void create_layer_popup(struct client *client) {
+	if (client->panel_popup != NULL) {
+		return;
+	}
+	struct xdg_positioner *positioner =
+		xdg_wm_base_create_positioner(client->wm_base);
+	int width = client->panel_width > 0 ? client->panel_width : client->width;
+	int height = client->panel_height > 0 ? client->panel_height : client->height;
+
+	xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_BOTTOM_LEFT);
+	xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+	xdg_positioner_set_size(positioner, width, height);
+	// The panel's own box: the menu starts where the bar ends
+	xdg_positioner_set_anchor_rect(positioner, 0, 0, client->width,
+		client->height);
+	xdg_positioner_set_constraint_adjustment(positioner,
+		XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y
+			| XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X);
+
+	client->panel_surface = wl_compositor_create_surface(client->compositor);
+	client->panel_xdg_surface = xdg_wm_base_get_xdg_surface(
+		client->wm_base, client->panel_surface);
+	xdg_surface_add_listener(client->panel_xdg_surface,
+		&panel_xdg_surface_listener, client);
+	client->panel_popup = xdg_surface_get_popup(client->panel_xdg_surface,
+		NULL, positioner);
+	xdg_popup_add_listener(client->panel_popup, &panel_popup_listener,
+		client);
+	zwlr_layer_surface_v1_get_popup(client->layer_surface,
+		client->panel_popup);
+	xdg_positioner_destroy(positioner);
+
+	// The first commit has no buffer: it is what asks for the configure
+	wl_surface_commit(client->panel_surface);
+}
+
 /* Unmapping would leave the popup object alive, and the compositor counts
  * objects, not mapped surfaces: closing it means destroying it, like a menu
  * that is dismissed. */
@@ -1537,6 +1642,7 @@ int main(int argc, char **argv) {
 		.popup_width = DEFAULT_POPUP_WIDTH,
 		.popup_height = DEFAULT_POPUP_HEIGHT,
 		.popup_color = DEFAULT_POPUP_COLOR,
+		.panel_color = DEFAULT_POPUP_COLOR,
 		.app_id = "fx-test-toplevel",
 		.title = "test window",
 		.buffer_scale = 1,
@@ -1601,6 +1707,25 @@ int main(int argc, char **argv) {
 					&client.keyboard_interactivity)) {
 				fprintf(stderr, "test-toplevel: --keyboard-interactive wants"
 					" none|on-demand|exclusive\n");
+				return 1;
+			}
+		} else if (strcmp(argv[i], "--layer-popup") == 0) {
+			// A menu of the panel: it needs the panel (`--layer-shell`)
+			client.has_layer_popup = true;
+		} else if (strcmp(argv[i], "--layer-popup-color") == 0
+				&& i + 1 < argc) {
+			if (!parse_color(argv[++i], &client.panel_color,
+					&client.panel_has_alpha)) {
+				fprintf(stderr, "test-toplevel: --layer-popup-color wants"
+					" RRGGBB or RRGGBBAA\n");
+				return 1;
+			}
+		} else if (strcmp(argv[i], "--layer-popup-size") == 0
+				&& i + 1 < argc) {
+			if (!parse_size(argv[++i], &client.panel_width,
+					&client.panel_height)) {
+				fprintf(stderr, "test-toplevel: --layer-popup-size wants"
+					" WxH\n");
 				return 1;
 			}
 		} else if (strcmp(argv[i], "--key-color") == 0 && i + 1 < argc) {
@@ -1719,7 +1844,9 @@ int main(int argc, char **argv) {
 				" [--popup-size WxH] [--submenu RRGGBB[AA]]]"
 				" [--layer-shell [--anchor EDGE]"
 				" [--margin N] [--layer L]"
-				" [--keyboard-interactive none|on-demand|exclusive]]"
+				" [--keyboard-interactive none|on-demand|exclusive]"
+				" [--layer-popup [--layer-popup-color RRGGBB[AA]]"
+				" [--layer-popup-size WxH]]]"
 				" [--key-color RRGGBB[AA]] [--click-color RRGGBB[AA]]"
 				" [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]"
 				" [--subsurface WxH@X,Y:RRGGBB[AA]] [--geometry X,Y,WxH]"
@@ -1746,6 +1873,10 @@ int main(int argc, char **argv) {
 	}
 	if (client.use_layer_shell && client.layer_shell == NULL) {
 		fprintf(stderr, "test-toplevel: no zwlr_layer_shell_v1\n");
+		return 1;
+	}
+	if (client.has_layer_popup && !client.use_layer_shell) {
+		fprintf(stderr, "test-toplevel: --layer-popup needs --layer-shell\n");
 		return 1;
 	}
 
@@ -1897,6 +2028,11 @@ int main(int argc, char **argv) {
 		// in flight at this point
 		wl_display_roundtrip(client.display);
 		create_popup(&client);
+	}
+	if (client.has_layer_popup && client.use_layer_shell) {
+		// The same for a panel: the menu hangs off a mapped layer surface
+		wl_display_roundtrip(client.display);
+		create_layer_popup(&client);
 	}
 	if (client.control_path != NULL) {
 		client.control = control_client_connect(client.control_path);
