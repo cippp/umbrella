@@ -247,6 +247,16 @@ struct client {
 	struct zwp_text_input_manager_v3 *text_input_manager;
 	struct zwp_text_input_v3 *text_input;
 
+	// A clipboard source of this client's own (the `copy` command): the way a
+	// terminal copies, through wl_data_device and not through a clipboard
+	// manager's protocol, and it needs a serial from an input event — the
+	// keyboard's last one is kept for it
+	struct wl_data_device_manager *data_manager;
+	struct wl_data_device *data_device;
+	struct wl_data_source *data_source;
+	uint32_t last_serial;
+	char copy_text[1024];
+
 	// A layer-shell surface instead of a toplevel, with where it goes
 	bool use_layer_shell;
 	// What a layer surface asks the compositor to reserve for it: -1 means "no
@@ -683,6 +693,61 @@ static const struct zwp_text_input_v3_listener text_input_listener = {
 	.done = handle_text_input_done,
 };
 
+/* --- a copy from the client itself (the `copy` command) ------------------ */
+
+/* The receiver asked for the text: the client writes it to the fd it was given.
+ * What is sent is the string of the last `copy`, and the mime type is not looked
+ * at — a clipboard that offers one type only has one answer. */
+static void handle_data_source_send(void *data, struct wl_data_source *source,
+		const char *mime_type, int32_t fd) {
+	struct client *client = data;
+
+	// A short-lived file for the bytes: the pipe is the receiver's, and it may
+	// be read in chunks
+	size_t length = strlen(client->copy_text);
+	int from = create_shm_file(length > 0 ? length : 1);
+	if (from >= 0) {
+		if (length > 0) {
+			ssize_t written = write(from, client->copy_text, length);
+			(void)written;
+		}
+		lseek(from, 0, SEEK_SET);
+		char buffer[4096];
+		ssize_t got;
+		while ((got = read(from, buffer, sizeof(buffer))) > 0) {
+			if (write(fd, buffer, (size_t)got) < 0) {
+				break;
+			}
+		}
+		close(from);
+	}
+	close(fd);
+}
+
+static void handle_data_source_cancelled(void *data,
+		struct wl_data_source *source) {
+	struct client *client = data;
+
+	// Somebody else copied: the compositor is done with this source
+	wl_data_source_destroy(source);
+	client->data_source = NULL;
+}
+
+static const struct wl_data_source_listener data_source_listener = {
+	.send = handle_data_source_send,
+	.cancelled = handle_data_source_cancelled,
+};
+
+/* Needs the manager and the seat, again with no promised order. */
+static void maybe_create_data_device(struct client *client) {
+	if (client->data_device != NULL || client->data_manager == NULL
+			|| client->seat == NULL) {
+		return;
+	}
+	client->data_device = wl_data_device_manager_get_data_device(
+		client->data_manager, client->seat);
+}
+
 /* Needs the manager and the seat, and neither order is promised by the
  * registry, so both bindings ask for it. */
 static void maybe_create_text_input(struct client *client) {
@@ -733,6 +798,9 @@ static void handle_keyboard_key(void *data, struct wl_keyboard *keyboard,
 		uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
 	struct client *client = data;
 
+	// The serial a copy has to quote: the compositor only accepts one it gave
+	// this client in an input event
+	client->last_serial = serial;
 	if (state != WL_KEYBOARD_KEY_STATE_PRESSED || !client->has_key_color) {
 		return;
 	}
@@ -1047,6 +1115,13 @@ static void handle_global(void *data, struct wl_registry *registry, uint32_t nam
 			version < 5 ? version : 5);
 		wl_seat_add_listener(client->seat, &seat_listener, client);
 		maybe_create_text_input(client);
+		maybe_create_data_device(client);
+	} else if (strcmp(interface, wl_data_device_manager_interface.name) == 0) {
+		// 3 is where drag-and-drop's actions are; a copy needs only the first
+		// version's requests, and the bind stops at 3
+		client->data_manager = wl_registry_bind(registry, name,
+			&wl_data_device_manager_interface, version < 3 ? version : 3);
+		maybe_create_data_device(client);
 	} else if (strcmp(interface, zwp_text_input_manager_v3_interface.name) == 0) {
 		// One version of the protocol, and this client only listens: it has no
 		// input method to send anything with
@@ -1622,6 +1697,60 @@ static void handle_control_popup(struct control_client *control, int argc,
 	} else if (client->popup != NULL) {
 		destroy_popup(client);
 	}
+	wl_display_flush(client->display);
+	control_client_reply_ok(control, argv[0]);
+}
+
+/* `copy <text>`: this client copies the way a terminal does, through its own
+ * wl_data_device, instead of through a clipboard manager's protocol. A copy has
+ * to quote a serial the compositor gave this client in an input event —
+ * `key_send` is what a scenario can produce — and the client refuses rather than
+ * guessing when it has not had one. */
+static void handle_control_copy(struct control_client *control, int argc,
+		char **argv, void *data) {
+	struct client *client = data;
+
+	if (argc < 2) {
+		control_client_reply_err(control, argv[0], "usage: copy <text>");
+		return;
+	}
+	if (client->data_device == NULL || client->data_manager == NULL) {
+		control_client_reply_err(control, argv[0],
+			"the client has no data device");
+		return;
+	}
+	if (client->last_serial == 0) {
+		control_client_reply_err(control, argv[0], "the client has had no input "
+			"event to take a serial from");
+		return;
+	}
+
+	// The words after the command, with the spaces the scenario typed between
+	// them: the channel splits on whitespace and the text is the rest of the line
+	size_t used = 0;
+	client->copy_text[0] = '\0';
+	for (int i = 1; i < argc && used < sizeof(client->copy_text) - 1; i++) {
+		int written = snprintf(client->copy_text + used,
+			sizeof(client->copy_text) - used, "%s%s", i > 1 ? " " : "",
+			argv[i]);
+		if (written < 0) {
+			break;
+		}
+		used += (size_t)written;
+	}
+
+	if (client->data_source != NULL) {
+		wl_data_source_destroy(client->data_source);
+		client->data_source = NULL;
+	}
+	struct wl_data_source *source = wl_data_device_manager_create_data_source(
+		client->data_manager);
+	wl_data_source_add_listener(source, &data_source_listener, client);
+	wl_data_source_offer(source, "text/plain;charset=utf-8");
+	wl_data_source_offer(source, "text/plain");
+	wl_data_device_set_selection(client->data_device, source,
+		client->last_serial);
+	client->data_source = source;
 	wl_display_flush(client->display);
 	control_client_reply_ok(control, argv[0]);
 }
@@ -2266,6 +2395,8 @@ int main(int argc, char **argv) {
 			handle_control_popup, &client);
 		control_client_add_command(client.control, "second",
 			handle_control_second, &client);
+		control_client_add_command(client.control, "copy",
+			handle_control_copy, &client);
 		control_client_add_command(client.control, "fullscreen",
 			handle_control_fullscreen, &client);
 		control_client_add_command(client.control, "maximize",
