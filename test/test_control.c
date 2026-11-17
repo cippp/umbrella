@@ -29,7 +29,7 @@
 
 #include "control.h"
 
-#define SOCKET_PATH "/tmp/fx-test-control.sock"
+#define SOCKET_PATH "/tmp/umbrella-control.sock"
 
 struct fixture {
 	struct wl_display *display;

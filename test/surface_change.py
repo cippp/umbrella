@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dwl's `tests/scenarios/surface_change.yaml`, run on fx-test — and the one dwl
+"""dwl's `tests/scenarios/surface_change.yaml`, run on umbrella — and the one dwl
 cannot write: the frame is captured *partially*.
 
 A translucent window is told to commit a buffer of another color, over the

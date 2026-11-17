@@ -17,8 +17,8 @@
  * The client connects; the harness listens. The harness therefore creates its
  * socket before it spawns the client, and there is no retry anywhere.
  */
-#ifndef FX_TEST_LIB_CONTROL_CONTROL_CLIENT_H
-#define FX_TEST_LIB_CONTROL_CONTROL_CLIENT_H
+#ifndef UMBRELLA_LIB_CONTROL_CONTROL_CLIENT_H
+#define UMBRELLA_LIB_CONTROL_CONTROL_CLIENT_H
 
 #include <stdbool.h>
 

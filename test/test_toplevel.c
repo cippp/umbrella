@@ -45,7 +45,7 @@
  * `--blur-region` is the client's half of ext-background-effect-v1: the window
  * asks the compositor to blur the backdrop of a rectangle of its own surface
  * (surface-local, as the protocol says) and draws nothing different. The
- * compositor applies it by hand — `fx-test/main.c` sizes the blur node from the
+ * compositor applies it by hand — `umbrella/main.c` sizes the blur node from the
  * region — and a region of width or height 0 is the way to ask for no effect at
  * all, which is what `--blur-region-toggle 0,0,0,0` commits on SIGUSR1. A region
  * larger than the surface is clipped by the compositor, which is what the
@@ -74,12 +74,12 @@
  * different: `--size` and `--blur-region` do not change when the scale does.
  *
  * `--log-globals` prints every global the registry announces, with its version
- * (`fx-test: global xdg_activation_v1 1`). A client that is missing one of them
+ * (`umbrella: global xdg_activation_v1 1`). A client that is missing one of them
  * is what a warning in a terminal's first line is about, so a scenario about
  * the globals asks the client instead of trusting a list in the compositor.
  *
  * `--log-states` prints the tiled state of every configure it is sent
- * (`fx-test: toplevel tiled top bottom left right`, or `... tiled none`), which
+ * (`umbrella: toplevel tiled top bottom left right`, or `... tiled none`), which
  * is how a scenario hears what the compositor decided: a tiling compositor has
  * to say so, and a client that rounds itself to its own grid (foot) only fills
  * the box it is given when it was told. Nothing is printed without the flag, so
@@ -439,9 +439,9 @@ static void log_toplevel_states(struct wl_array *states) {
 	}
 
 	if (!top && !bottom && !left && !right) {
-		printf("fx-test: toplevel tiled none\n");
+		printf("umbrella: toplevel tiled none\n");
 	} else {
-		printf("fx-test: toplevel tiled%s%s%s%s\n",
+		printf("umbrella: toplevel tiled%s%s%s%s\n",
 			top ? " top" : "", bottom ? " bottom" : "",
 			left ? " left" : "", right ? " right" : "");
 	}
@@ -679,7 +679,7 @@ static bool create_second_window(struct client *client) {
  * arrives is a bar with nothing on it, and the log is the only place that shows
  * the difference.
  *
- * Every line is `fx-test: toplevel <n> <what> ...`, numbered in the order the
+ * Every line is `umbrella: toplevel <n> <what> ...`, numbered in the order the
  * handles arrived: an event names its handle by that number, which is the only
  * identity a scenario can follow from one line to the next. */
 struct toplevel_entry {
@@ -693,7 +693,7 @@ static struct wl_list toplevels = { .prev = &toplevels, .next = &toplevels };
 
 static void toplevel_print(struct toplevel_entry *entry, const char *what,
 		const char *value) {
-	printf("fx-test: toplevel %d %s%s%s\n", entry->index, what,
+	printf("umbrella: toplevel %d %s%s%s\n", entry->index, what,
 		value != NULL ? " " : "", value != NULL ? value : "");
 	fflush(stdout);
 }
@@ -812,7 +812,7 @@ static void handle_toplevel_manager_toplevel(void *data,
 
 static void handle_toplevel_manager_finished(void *data,
 		struct zwlr_foreign_toplevel_manager_v1 *manager) {
-	printf("fx-test: toplevel list finished\n");
+	printf("umbrella: toplevel list finished\n");
 	fflush(stdout);
 }
 
@@ -834,7 +834,7 @@ static void handle_text_input_enter(void *data,
 	(void)data;
 	(void)text_input;
 	(void)surface;
-	printf("fx-test: text input enter\n");
+	printf("umbrella: text input enter\n");
 	fflush(stdout);
 }
 
@@ -843,7 +843,7 @@ static void handle_text_input_leave(void *data,
 	(void)data;
 	(void)text_input;
 	(void)surface;
-	printf("fx-test: text input leave\n");
+	printf("umbrella: text input leave\n");
 	fflush(stdout);
 }
 
@@ -1248,7 +1248,7 @@ static void handle_global(void *data, struct wl_registry *registry, uint32_t nam
 	struct client *client = data;
 
 	if (client->log_globals) {
-		printf("fx-test: global %s %u\n", interface, version);
+		printf("umbrella: global %s %u\n", interface, version);
 		fflush(stdout);
 	}
 
@@ -2166,7 +2166,7 @@ int main(int argc, char **argv) {
 		.popup_height = DEFAULT_POPUP_HEIGHT,
 		.popup_color = DEFAULT_POPUP_COLOR,
 		.panel_color = DEFAULT_POPUP_COLOR,
-		.app_id = "fx-test-toplevel",
+		.app_id = "umbrella-toplevel",
 		.title = "test window",
 		.buffer_scale = 1,
 		.control_path = NULL,
@@ -2561,7 +2561,7 @@ int main(int argc, char **argv) {
 			// when something changes, so a client that asks for nothing is never
 			// told anything. GTK is the client that still binds it, and it takes
 			// the server side as given — measured: it drops its own frame with
-			// no mode event at all (docs/new-wm.md)
+			// no mode event at all (docs/wet-wm.md)
 			drop_client_side_decorations(&client);
 		}
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dwl's `tests/scenarios/corner_radius.yaml`, run on fx-test.
+"""dwl's `tests/scenarios/corner_radius.yaml`, run on umbrella.
 
 A white 400x300 window on the green background at (100,100), one capture, and
 three points: the corner of the window's box, a point just inside the arc, and
@@ -12,7 +12,7 @@ red 255), and both are outside the band. That is also why the band's limits are
 two-sided: green ≥ 150 and red ≤ 50 rule out the border and the content at once.
 
 Where the probe sits differs from dwl's file, and the reason is a property of
-the decoration, not of the test: fx-test draws the border *outside* the window,
+the decoration, not of the test: umbrella draws the border *outside* the window,
 so the box's outer corner is (96,96) rather than (100,100) — dwl's border is
 inside the window's geometry. The three probes are otherwise the same points:
 the outer corner, 10 px inside the window, and the centre.

@@ -11,8 +11,8 @@
  * library has no way to reach into the window manager's state, so it cannot
  * grow a dependency on it (docs/design-decisions/dwl-is-a-consumer.md).
  */
-#ifndef FX_TEST_LIB_CONTROL_CONTROL_H
-#define FX_TEST_LIB_CONTROL_CONTROL_H
+#ifndef UMBRELLA_LIB_CONTROL_CONTROL_H
+#define UMBRELLA_LIB_CONTROL_CONTROL_H
 
 #include <stdbool.h>
 

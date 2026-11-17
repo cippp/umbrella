@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dwl's `tests/scenarios/multi_output.yaml`, run on fx-test.
+"""dwl's `tests/scenarios/multi_output.yaml`, run on umbrella.
 
 Two outputs side by side, 1280x720 and 640x480, and a floating window wider than
 the seam: 400 px at x=1000, so 120 px of it are past the seam at 1280 and each
@@ -9,7 +9,7 @@ vacated area on the left and draw it at the new place on both.
 The point is that everything is per output: the shadow below the window is past
 the seam, on the second output, and the captures taken without a full redraw
 have to match the full renders of the same state, one comparison per output.
-Against dwl's file, `float`/`resize` are steps fx-test does not have (every window
+Against dwl's file, `float`/`resize` are steps umbrella does not have (every window
 here floats at the size of its buffer) and the wallpaper is generated instead of
 read from `solid_green.png`.
 

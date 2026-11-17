@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""dwl's `tests/scenarios/damage_blur.yaml`, run on fx-test, without the case
-dwl writes for `resize` (fx-test has no command that resizes a window).
+"""dwl's `tests/scenarios/damage_blur.yaml`, run on umbrella, without the case
+dwl writes for `resize` (umbrella has no command that resizes a window).
 
 A blur node re-reads the pixels around it, so the damage of the frame has to be
 extended, otherwise a partial render leaves the blur of an older state on

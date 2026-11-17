@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dwl's `tests/scenarios/alpha_bleed.yaml`, run on fx-test.
+"""dwl's `tests/scenarios/alpha_bleed.yaml`, run on umbrella.
 
 Same steps, same probes: a translucent 600x400 window — green at alpha
 64/255 — at (100,100) over a uniform bright blue wallpaper. The blend is
@@ -14,13 +14,13 @@ Three differences from the dwl file, each a property of the harness rather than
 of the test:
 
   * `set_wallpaper: solid_blue.png` is a step here, `set_wallpaper solid 0080ff`:
-    fx-test has no image files, and its backgrounds are solid colours;
+    umbrella has no image files, and its backgrounds are solid colours;
   * `float`, `resize` and `settle` are not steps either — every window here is
     floating at the size of its buffer, which the client is asked for at spawn,
     and `move` lands in the same frame as the dump (the channel's `settle` is
     implicit in `dump`, which waits for the frame);
   * the colour is `00400040`, not `00ff0040`. dwl's `test_window` premultiplies
-    the colour it is given and fx-test's `test-toplevel` does not, so the same
+    the colour it is given and umbrella's `test-toplevel` does not, so the same
     pixels come from a premultiplied value here. Passing `00ff0040` would draw
     straight alpha — green 255, not 64 — and every probe below would fail.
 

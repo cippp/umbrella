@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dwl's `tests/scenarios/shadow_falloff.yaml`, run on fx-test.
+"""dwl's `tests/scenarios/shadow_falloff.yaml`, run on umbrella.
 
 Same steps, same probes: a white 400x300 window at (100,100) on a solid green
 background, one capture, and four points at increasing distance from the
@@ -10,12 +10,12 @@ wrong sigma moves these numbers.
 Two differences from the dwl file, both properties of the compositor rather than
 of the test:
 
-  * `set_wallpaper: solid_green.png` is not a step here — every output of fx-test
+  * `set_wallpaper: solid_green.png` is not a step here — every output of umbrella
     has a solid green background already;
   * `float` and `resize` are not steps either — every window here is floating at
     the size of its buffer, which the client is asked for at spawn.
 
-And one property of the decoration: fx-test draws the border *outside* the
+And one property of the decoration: umbrella draws the border *outside* the
 window, so the shadow starts one border width further out. The probes are at the
 same distances from the *outer edge*, which is where dwl's probes start too.
 
@@ -41,7 +41,7 @@ WIDTH, HEIGHT = 1280, 720
 WIN_X, WIN_Y, WIN_W, WIN_H = 100, 100, 400, 300
 BORDER = 4
 # dwl's test configuration: the shadow of the focused window is #0000ff with
-# sigma 40. fx-test has one shadow for every window.
+# sigma 40. umbrella has one shadow for every window.
 SHADOW_SIGMA = 40
 
 # The measured value at each distance from the outer edge. The same on both

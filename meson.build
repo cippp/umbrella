@@ -1,5 +1,5 @@
 project(
-	'fx-test',
+	'umbrella',
 	'c',
 	version: '0.1.0',
 	license: 'MIT',
@@ -156,7 +156,7 @@ foreign_toplevel_private_code = custom_target(
 # wlroots (`wlr_xdg_decoration_v1`, `wlr_server_decoration`), while a client that
 # asks for server-side decorations has to speak the protocol itself. xdg-decoration
 # is an upstream one; the KDE one is obsolete, kept because GTK never adopted
-# xdg-decoration and is the client that still asks through it (docs/new-wm.md).
+# xdg-decoration and is the client that still asks through it (docs/wet-wm.md).
 decoration_xml = wl_protocol_dir / 'unstable/xdg-decoration/xdg-decoration-unstable-v1.xml'
 decoration_client_header = custom_target(
 	'xdg-decoration-client-header',
@@ -205,11 +205,11 @@ text_input_private_code = custom_target(
 
 # The control channel is built and tested before there is a compositor to run
 # it in: it only needs wayland-server, and the test talks to it over its socket
-# (docs/plan-fx-test.md F2).
+# (docs/plan-umbrella.md F2).
 subdir('lib/control')
 
 fx_test_exe = executable(
-	'fx-test',
+	'umbrella',
 	'main.c',
 	layer_shell_server_header,
 	dependencies: [control_dep, pixman_dep, xkbcommon_dep],

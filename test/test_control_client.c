@@ -29,7 +29,7 @@
 
 #include "control_client.h"
 
-#define SOCKET_PATH "/tmp/fx-test-control-client.sock"
+#define SOCKET_PATH "/tmp/umbrella-control-client.sock"
 
 struct fixture {
 	int listen_fd;

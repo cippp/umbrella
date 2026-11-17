@@ -76,7 +76,7 @@ jobs:
 
       # The uninstalled pkg-config files point into the build tree, so nothing
       # is installed and no prefix has to be cleaned between runs.
-      - name: Build fx-test
+      - name: Build umbrella
         run: |
           export PKG_CONFIG_PATH="$PWD/wlroots-build/meson-uninstalled"
           meson setup build
@@ -207,7 +207,7 @@ jobs:
             -Dxwayland=disabled -Dexamples=false -Dtests=false
           meson compile -C wlroots-build
 
-      - name: Build fx-test
+      - name: Build umbrella
         run: |
           export PKG_CONFIG_PATH="$PWD/wlroots-build/meson-uninstalled"
           meson setup build

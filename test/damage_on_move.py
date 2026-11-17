@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dwl's `tests/scenarios/damage_on_move.yaml`, run on fx-test.
+"""dwl's `tests/scenarios/damage_on_move.yaml`, run on umbrella.
 
 A translucent window is moved, dumped, moved somewhere else, dumped, and moved
 back — and the last capture has to be identical to the first, byte for byte.

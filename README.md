@@ -1,4 +1,4 @@
-# fx-test
+# umbrella
 
 The test compositor for the effects in
 [`dwl2-wlroots`](https://github.com/cippp/dwl2-wlroots): a small wlroots

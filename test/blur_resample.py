@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dwl's `tests/scenarios/blur_resample.yaml`, run on fx-test.
+"""dwl's `tests/scenarios/blur_resample.yaml`, run on umbrella.
 
 A translucent window sits over a green checkerboard, and the backdrop is then
 replaced with the blue one: the blur behind the window has to re-sample it. The
@@ -22,7 +22,7 @@ changes. Replacing the wallpaper node is exactly such a change, and nothing in
 the compositor invalidates the cache on its own — `set_wallpaper` destroys the
 node and lets the scene damage what it covered.
 
-Not ported: `resize` and the `xray` variant (fx-test has no resize command, and
+Not ported: `resize` and the `xray` variant (umbrella has no resize command, and
 this fork's blur always samples the scene below, so there is nothing to toggle).
 """
 

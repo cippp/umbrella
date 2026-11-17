@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dwl's `tests/scenarios/blur_cache_ab.yaml`, run on fx-test.
+"""dwl's `tests/scenarios/blur_cache_ab.yaml`, run on umbrella.
 
 A/B of the optimized-blur cache for a floating translucent window (400x300 at
 300,200, `10101080` over the green checkerboard). Every frame of the workload
@@ -19,7 +19,7 @@ strength of the blur, the passes, the region it was filled from) is a finding.
 The table it prints is the deliverable, as in dwl, where the file has no asserts
 at all; the ratios are printed for the same reason.
 
-Against dwl's file: `float`/`resize` are steps fx-test does not have (a window
+Against dwl's file: `float`/`resize` are steps umbrella does not have (a window
 here is floating at the size of its buffer), the wallpaper is generated instead
 of read from `checker_green_16.png`, and the shadow is off — it would draw in the
 strip as well and there is nothing in it to measure.

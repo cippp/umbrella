@@ -4,8 +4,8 @@
  * other's library, because the compositor's half needs wayland-server and a
  * client's half must not.
  */
-#ifndef FX_TEST_LIB_CONTROL_FRAMING_H
-#define FX_TEST_LIB_CONTROL_FRAMING_H
+#ifndef UMBRELLA_LIB_CONTROL_FRAMING_H
+#define UMBRELLA_LIB_CONTROL_FRAMING_H
 
 #define CONTROL_MAX_ARGV 32
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dwl's `tests/scenarios/layer_shell_notification.yaml`, run on fx-test.
+"""dwl's `tests/scenarios/layer_shell_notification.yaml`, run on umbrella.
 
 A notification like dunst's: a blue 300x120 layer surface at overlay level,
 anchored to the top right corner with a 24 px margin, so it touches no screen

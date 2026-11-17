@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dwl's `tests/scenarios/perf_renderer_cost.yaml`, on fx-test: what one frame of
+"""dwl's `tests/scenarios/perf_renderer_cost.yaml`, on umbrella: what one frame of
 the same scene costs, with the cached backdrop and without it.
 
 This is a benchmark that runs in the suite, not a pass/fail on speed: a
@@ -10,7 +10,7 @@ whole-screen frame costs several times a ten-pixel one, and the cached backdrop
 beats re-blurring a window, which is a ratio and not a count. The table it prints
 is the deliverable.
 
-The scene is dwl's, minus what fx-test does not have (a layer-shell panel): a
+The scene is dwl's, minus what umbrella does not have (a layer-shell panel): a
 900x600 tiled-looking translucent window and a 500x300 one beside it, over the
 checkerboard, with blur, shadow and rounded corners on. Three workloads, dwl's
 three: `content` damages a block inside the larger window (a client redrawing),

@@ -21,9 +21,9 @@ trap cleanup EXIT
 
 export XDG_RUNTIME_DIR="$tmp"
 chmod 700 "$tmp"
-export FX_TEST_CONTROL="$tmp/control.sock"
-export FX_TEST_WIDTH=320
-export FX_TEST_HEIGHT=200
+export UMBRELLA_CONTROL="$tmp/control.sock"
+export UMBRELLA_WIDTH=320
+export UMBRELLA_HEIGHT=200
 
 "$exe" >"$tmp/log" 2>&1 &
 pid=$!
@@ -45,7 +45,7 @@ wait_for() {
 }
 
 socket_exists() {
-	[ -S "$FX_TEST_CONTROL" ]
+	[ -S "$UMBRELLA_CONTROL" ]
 }
 compositor_running() {
 	kill -0 "$pid" 2>/dev/null
@@ -53,7 +53,7 @@ compositor_running() {
 
 wait_for "the compositor never created the control socket" socket_exists
 
-python3 - "$FX_TEST_CONTROL" "$toplevel" "$tmp/dump.ppm" <<'PY'
+python3 - "$UMBRELLA_CONTROL" "$toplevel" "$tmp/dump.ppm" <<'PY'
 import socket, sys, time
 
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

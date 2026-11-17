@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dwl's `tests/scenarios/wallpaper_cache.yaml`, run on fx-test.
+"""dwl's `tests/scenarios/wallpaper_cache.yaml`, run on umbrella.
 
 The window's blur is the *cached* one (`blur_cache 1`, dwl's `blur_layer`): the
 compositor keeps one blurred picture of the backdrop per output and every window

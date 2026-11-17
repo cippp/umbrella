@@ -9,7 +9,7 @@ the commit of the frame it captured, so there is no sleep anywhere.
 The steps are the ones a dwl scenario uses (`spawn_client`, `move`, `focus`,
 `set_effects`, `set_wallpaper`, `dump`); what a compositor does not have, it does not pretend to
 have — a dwl scenario that floats or resizes a window omits those steps here
-because every window of fx-test is floating at the size its buffer has.
+because every window of umbrella is floating at the size its buffer has.
 """
 
 import os
@@ -110,16 +110,16 @@ class Compositor:
 
         env = dict(os.environ)
         env["XDG_RUNTIME_DIR"] = self.runtime
-        env["FX_TEST_CONTROL"] = self.control_path
-        env["FX_TEST_WIDTH"] = str(width)
-        env["FX_TEST_HEIGHT"] = str(height)
+        env["UMBRELLA_CONTROL"] = self.control_path
+        env["UMBRELLA_WIDTH"] = str(width)
+        env["UMBRELLA_HEIGHT"] = str(height)
         if renderer is not None:
             env["WLR_RENDERER"] = renderer
 
         self.log_path = os.path.join(self.runtime, "log")
         self.log = open(self.log_path, "wb")
-        # The arguments belong to the compositor: fx-test's fixture is its
-        # default, new-wm's is `--test`, and neither harness should carry the
+        # The arguments belong to the compositor: umbrella's fixture is its
+        # default, wet's is `--test`, and neither harness should carry the
         # other's spelling
         self.process = subprocess.Popen([exe] + list(args or []), env=env,
                                         stdout=self.log, stderr=self.log)

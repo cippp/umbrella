@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dwl's `tests/scenarios/layer_shell_blur.yaml`, run on fx-test.
+"""dwl's `tests/scenarios/layer_shell_blur.yaml`, run on umbrella.
 
 A translucent layer-shell notification — a 300x120 surface anchored to the top
 right corner with a 24 px margin, at overlay level, 50% white — over the checkered
@@ -14,7 +14,7 @@ Two differences from the dwl file, both properties of the harness rather than of
 the test: `set_wallpaper: checker_green_16.png` is a step here as
 `set_wallpaper checker 16` (the same pattern, generated rather than decoded), and
 `settle` comes before the dump instead of after the client — the channel's `dump`
-waits for the frame anyway. The shadow is off: fx-test's layer surfaces have no
+waits for the frame anyway. The shadow is off: umbrella's layer surfaces have no
 shadow, and the counts are about what is under the notification.
 
 The colour is `80808080`, a premultiplied white at half alpha: this client, like

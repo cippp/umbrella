@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dwl's `tests/scenarios/corner_radius_rotated.yaml`, run on fx-test.
+"""dwl's `tests/scenarios/corner_radius_rotated.yaml`, run on umbrella.
 
 One blue 400x300 window in the corner of the output, rotated six ways, and a
 probe in each of its four corners after every rotation. The radii are set per
@@ -8,7 +8,7 @@ four equal corners survives any corner mapping: a rotation that puts the arc on
 the wrong corner would look perfect.
 
 What each probe has to show is what the geometry means here, and it differs from
-dwl by one property of the decoration: fx-test draws the frame *outside* the
+dwl by one property of the decoration: umbrella draws the frame *outside* the
 window, so the window's corner pixel is covered by the frame's arc, and the
 background is a few pixels further out. dwl's border sits inside the client's
 geometry, so their corner probe lands on the background. The three square
@@ -20,7 +20,7 @@ A mapping that rounds another corner leaves this one blue and turns one of the
 three into the frame's colour, so each row fails from either side.
 
 `--layer-shell` is not needed: dwl's panel exists to get three corners on the
-screen edge (`layer_corner_radii()` rounds only the free one), and fx-test says
+screen edge (`layer_corner_radii()` rounds only the free one), and umbrella says
 which corners are rounded directly. `set_wallpaper` and `resize` are absent for
 the same reasons as in the other ported scenarios.
 """

@@ -50,7 +50,7 @@ while the panel is mapped, gives the same pixels with and without the repair
 (seven rows through the window at x = 600, byte for byte: (34,58,105) 5 px below
 its top edge, (46,78,79) at 10, (54,94,64) at 15, (71,128,71) from 80 px down).
 So dwl's harness cannot see the ring, and this file is the only test for it; the
-border width it varies is fx-test's `border` command.
+border width it varies is umbrella's `border` command.
 """
 
 import os
