@@ -15,7 +15,7 @@
  *                 [--geometry X,Y,WxH]
  *                 [--decoration | --kde-decoration]
  *                 [--scale N] [--fractional-scale] [--shrink WxH]
- *                 [--log-states] [--log-globals]
+ *                 [--log-states] [--log-globals] [--log-toplevels]
  *
  * `--layer-shell` makes it a layer-shell surface instead of a toplevel: a
  * notification or a panel, not a window. `--anchor top-right --margin 24
@@ -78,6 +78,10 @@
  * is what a warning in a terminal's first line is about, so a scenario about
  * the globals asks the client instead of trusting a list in the compositor.
  *
+ * `--log-toplevels` prints the identifier of every window in
+ * ext-foreign-toplevel-list (`umbrella: toplevel <identifier>`), which is the
+ * name a screenshot program is handed on its command line.
+ *
  * `--log-states` prints the tiled state of every configure it is sent
  * (`umbrella: toplevel tiled top bottom left right`, or `... tiled none`), which
  * is how a scenario hears what the compositor decided: a tiling compositor has
@@ -105,6 +109,7 @@
 
 #include "control_client.h"
 #include "ext-background-effect-v1-client-protocol.h"
+#include "ext-foreign-toplevel-list-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
 #include "server-decoration-client-protocol.h"
 #include "text-input-unstable-v3-client-protocol.h"
@@ -368,6 +373,11 @@ struct client {
 	// Prints every global the registry announces (`--log-globals`), which is how
 	// a scenario asserts what a real client is offered before it draws
 	bool log_globals;
+	// Prints the identifier of every window in ext-foreign-toplevel-list
+	// (`--log-toplevels`), which is the name a screenshot program is given on
+	// the command line: nothing else in the session publishes it
+	bool log_toplevels;
+	struct ext_foreign_toplevel_list_v1 *toplevel_list;
 
 	// The harness' end of the conversation (`--control`), and the reply that is
 	// waiting for the compositor to catch up with what this client just sent
@@ -1243,6 +1253,71 @@ static void apply_blur_region(struct client *client, struct rect region) {
 	wl_region_destroy(wl_region);
 }
 
+/* The identifier of a window in ext-foreign-toplevel-list: the name a screenshot
+ * program is given on its command line (`grim -T`), and a token of the
+ * compositor's, so the only place a scenario can read it is out of a client. */
+static void handle_ext_toplevel_identifier(void *data,
+		struct ext_foreign_toplevel_handle_v1 *handle, const char *identifier) {
+	(void)data;
+	(void)handle;
+	printf("umbrella: toplevel %s\n", identifier);
+	fflush(stdout);
+}
+
+static void handle_ext_toplevel_title(void *data,
+		struct ext_foreign_toplevel_handle_v1 *handle, const char *title) {
+	(void)data;
+	(void)handle;
+	(void)title;
+}
+
+static void handle_ext_toplevel_app_id(void *data,
+		struct ext_foreign_toplevel_handle_v1 *handle, const char *app_id) {
+	(void)data;
+	(void)handle;
+	(void)app_id;
+}
+
+static void handle_ext_toplevel_done(void *data,
+		struct ext_foreign_toplevel_handle_v1 *handle) {
+	(void)data;
+	(void)handle;
+}
+
+static void handle_ext_toplevel_closed(void *data,
+		struct ext_foreign_toplevel_handle_v1 *handle) {
+	(void)data;
+	printf("umbrella: toplevel closed\n");
+	fflush(stdout);
+	ext_foreign_toplevel_handle_v1_destroy(handle);
+}
+
+static const struct ext_foreign_toplevel_handle_v1_listener ext_toplevel_listener = {
+	.identifier = handle_ext_toplevel_identifier,
+	.title = handle_ext_toplevel_title,
+	.app_id = handle_ext_toplevel_app_id,
+	.done = handle_ext_toplevel_done,
+	.closed = handle_ext_toplevel_closed,
+};
+
+static void handle_ext_toplevel(void *data, struct ext_foreign_toplevel_list_v1 *list,
+		struct ext_foreign_toplevel_handle_v1 *handle) {
+	(void)list;
+	ext_foreign_toplevel_handle_v1_add_listener(handle, &ext_toplevel_listener,
+		data);
+}
+
+static void handle_ext_toplevel_list_finished(void *data,
+		struct ext_foreign_toplevel_list_v1 *list) {
+	(void)data;
+	ext_foreign_toplevel_list_v1_destroy(list);
+}
+
+static const struct ext_foreign_toplevel_list_v1_listener toplevel_list_listener = {
+	.toplevel = handle_ext_toplevel,
+	.finished = handle_ext_toplevel_list_finished,
+};
+
 static void handle_global(void *data, struct wl_registry *registry, uint32_t name,
 		const char *interface, uint32_t version) {
 	struct client *client = data;
@@ -1273,6 +1348,12 @@ static void handle_global(void *data, struct wl_registry *registry, uint32_t nam
 		client->wm_base = wl_registry_bind(registry, name,
 			&xdg_wm_base_interface, version < 2 ? version : 2);
 		xdg_wm_base_add_listener(client->wm_base, &wm_base_listener, client);
+	} else if (client->log_toplevels && strcmp(interface,
+			ext_foreign_toplevel_list_v1_interface.name) == 0) {
+		client->toplevel_list = wl_registry_bind(registry, name,
+			&ext_foreign_toplevel_list_v1_interface, 1);
+		ext_foreign_toplevel_list_v1_add_listener(client->toplevel_list,
+			&toplevel_list_listener, client);
 	} else if (strcmp(interface, ext_background_effect_manager_v1_interface.name)
 			== 0) {
 		client->bg_effect_manager = wl_registry_bind(registry, name,
@@ -2187,6 +2268,8 @@ int main(int argc, char **argv) {
 			client.log_states = true;
 		} else if (strcmp(argv[i], "--log-globals") == 0) {
 			client.log_globals = true;
+		} else if (strcmp(argv[i], "--log-toplevels") == 0) {
+			client.log_toplevels = true;
 		} else if (strcmp(argv[i], "--shrink") == 0 && i + 1 < argc) {
 			if (!parse_size(argv[++i], &client.shrink_width,
 					&client.shrink_height)) {

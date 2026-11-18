@@ -72,6 +72,23 @@ bg_effect_private_code = custom_target(
 	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+# ext-foreign-toplevel-list-v1: the list a screenshot program reads to name a
+# window. Only the client side is generated here — the compositor's is wlroots'
+# `wlr_ext_foreign_toplevel_list_v1`.
+ftl_xml = wl_protocol_dir / 'staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml'
+ftl_client_header = custom_target(
+	'ext-foreign-toplevel-list-client-header',
+	input: ftl_xml,
+	output: 'ext-foreign-toplevel-list-v1-client-protocol.h',
+	command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+ftl_private_code = custom_target(
+	'ext-foreign-toplevel-list-private-code',
+	input: ftl_xml,
+	output: 'ext-foreign-toplevel-list-v1-protocol.c',
+	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
 # wp-fractional-scale-v1 is staging too, and the test client speaks both sides of
 # its one event: the compositor sends a preferred scale (wlroots' own
 # `wlr_fractional_scale_manager_v1` is on the server side), and the client picks
@@ -225,6 +242,8 @@ test_toplevel = executable(
 		layer_shell_private_code,
 		bg_effect_client_header,
 		bg_effect_private_code,
+		ftl_client_header,
+		ftl_private_code,
 		fractional_scale_client_header,
 		fractional_scale_private_code,
 		activation_client_header,
