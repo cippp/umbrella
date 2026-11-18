@@ -200,6 +200,9 @@ struct client {
 	// Prints the tiled state of each configure (`--log-states`): what the
 	// compositor says about the window, for the scenarios about that
 	bool log_states;
+	// Prints every scroll the pointer sends (`--log-axis`): the distance a
+	// client is told, which is what a `scroll_speed` is a change of
+	bool log_axis;
 	// The window box the client declares; the buffer may be bigger (a client
 	// side title bar in a subsurface) or the box may be an inset of it
 	struct rect geometry;
@@ -1042,6 +1045,17 @@ static void handle_pointer_button(void *data, struct wl_pointer *pointer,
 
 static void handle_pointer_axis(void *data, struct wl_pointer *pointer,
 		uint32_t time, uint32_t axis, wl_fixed_t value) {
+	struct client *client = data;
+
+	if (!client->log_axis) {
+		return;
+	}
+	// The distance in the protocol's unit, which is the one a compositor scales:
+	// `pointer axis vertical 30.000` is two notches where one is 15
+	printf("pointer axis %s %.3f\n",
+		axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? "vertical" : "horizontal",
+		wl_fixed_to_double(value));
+	fflush(stdout);
 }
 
 static void handle_pointer_frame(void *data, struct wl_pointer *pointer) {
@@ -1057,6 +1071,17 @@ static void handle_pointer_axis_stop(void *data, struct wl_pointer *pointer,
 
 static void handle_pointer_axis_discrete(void *data,
 		struct wl_pointer *pointer, uint32_t axis, int32_t discrete) {
+	struct client *client = data;
+
+	if (!client->log_axis) {
+		return;
+	}
+	// ...and the notches, which are the same scroll counted the way a client
+	// that steps by wheel clicks reads it
+	printf("pointer axis-discrete %s %d\n",
+		axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? "vertical" : "horizontal",
+		discrete);
+	fflush(stdout);
 }
 
 static const struct wl_pointer_listener pointer_listener = {
@@ -2277,6 +2302,8 @@ int main(int argc, char **argv) {
 			client.log_globals = true;
 		} else if (strcmp(argv[i], "--log-toplevels") == 0) {
 			client.log_toplevels = true;
+		} else if (strcmp(argv[i], "--log-axis") == 0) {
+			client.log_axis = true;
 		} else if (strcmp(argv[i], "--shrink") == 0 && i + 1 < argc) {
 			if (!parse_size(argv[++i], &client.shrink_width,
 					&client.shrink_height)) {
