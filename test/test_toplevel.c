@@ -78,9 +78,10 @@
  * is what a warning in a terminal's first line is about, so a scenario about
  * the globals asks the client instead of trusting a list in the compositor.
  *
- * `--log-toplevels` prints the identifier of every window in
- * ext-foreign-toplevel-list (`umbrella: toplevel <identifier>`), which is the
- * name a screenshot program is handed on its command line.
+ * `--log-toplevels` prints what every window says about itself in
+ * ext-foreign-toplevel-list, one field per line (`umbrella: toplevel identifier
+ * <id>`, `... title <title>`), the identifier being the name a screenshot
+ * program is handed on its command line.
  *
  * `--log-states` prints the tiled state of every configure it is sent
  * (`umbrella: toplevel tiled top bottom left right`, or `... tiled none`), which
@@ -1253,14 +1254,18 @@ static void apply_blur_region(struct client *client, struct rect region) {
 	wl_region_destroy(wl_region);
 }
 
-/* The identifier of a window in ext-foreign-toplevel-list: the name a screenshot
- * program is given on its command line (`grim -T`), and a token of the
- * compositor's, so the only place a scenario can read it is out of a client. */
+/* What a window says about itself in ext-foreign-toplevel-list, one line per
+ * event and the field named in it, because the three arrive in one burst and
+ * again whenever one changes (`umbrella: toplevel identifier a1b2…`). The
+ * identifier is the name a screenshot program is given on its command line
+ * (`grim -T`) and a token of the compositor's, so the only place a scenario can
+ * read it is out of a client; the title and the app_id are what a scenario
+ * changes to see that the compositor keeps the list in step. */
 static void handle_ext_toplevel_identifier(void *data,
 		struct ext_foreign_toplevel_handle_v1 *handle, const char *identifier) {
 	(void)data;
 	(void)handle;
-	printf("umbrella: toplevel %s\n", identifier);
+	printf("umbrella: toplevel identifier %s\n", identifier);
 	fflush(stdout);
 }
 
@@ -1268,14 +1273,16 @@ static void handle_ext_toplevel_title(void *data,
 		struct ext_foreign_toplevel_handle_v1 *handle, const char *title) {
 	(void)data;
 	(void)handle;
-	(void)title;
+	printf("umbrella: toplevel title %s\n", title);
+	fflush(stdout);
 }
 
 static void handle_ext_toplevel_app_id(void *data,
 		struct ext_foreign_toplevel_handle_v1 *handle, const char *app_id) {
 	(void)data;
 	(void)handle;
-	(void)app_id;
+	printf("umbrella: toplevel app_id %s\n", app_id);
+	fflush(stdout);
 }
 
 static void handle_ext_toplevel_done(void *data,
