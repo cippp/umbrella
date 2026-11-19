@@ -233,6 +233,17 @@ struct client {
 	uint32_t click_color;
 	bool click_has_alpha;
 	bool has_click_color;
+	// The pointer image the client draws itself, the way a game does it
+	// (`--cursor RRGGBB`, and the `cursor` command): a square of that colour
+	// with the hotspot in the middle, set on the serial of the last enter — a
+	// client may only set it while the pointer is over it. `off` is the other
+	// half of the protocol: `set_cursor` with no surface hides the pointer
+	bool has_cursor_color;
+	bool cursor_hidden;
+	uint32_t cursor_color;
+	struct wl_surface *cursor_surface;
+	uint32_t pointer_serial;
+	bool has_pointer_serial;
 	// What a layer surface asks the compositor for: a launcher wants the
 	// keyboard to itself, a panel on demand only (`--keyboard-interactive`)
 	uint32_t keyboard_interactivity;
@@ -1020,9 +1031,46 @@ static const struct wl_keyboard_listener keyboard_listener = {
 	.repeat_info = handle_keyboard_repeat_info,
 };
 
+/* The image a game sets for its own pointer. It needs the serial of the enter,
+ * so it is kept from the last one and applied when the command asks: that is
+ * also what lets a scenario try it from a client the pointer is *not* over,
+ * which is the request a compositor has to refuse. */
+#define CURSOR_SIZE 24
+
+static void cursor_apply(struct client *client) {
+	if (client->pointer == NULL || !client->has_pointer_serial) {
+		return;
+	}
+	if (!client->has_cursor_color) {
+		if (client->cursor_hidden) {
+			wl_pointer_set_cursor(client->pointer, client->pointer_serial,
+				NULL, 0, 0);
+			wl_display_flush(client->display);
+		}
+		return;
+	}
+	if (client->cursor_surface == NULL) {
+		client->cursor_surface = wl_compositor_create_surface(
+			client->compositor);
+	}
+	if (!draw_solid(client, client->cursor_surface, CURSOR_SIZE, CURSOR_SIZE,
+			client->cursor_color, false)) {
+		fprintf(stderr, "test-toplevel: cannot create the cursor buffer\n");
+		return;
+	}
+	wl_pointer_set_cursor(client->pointer, client->pointer_serial,
+		client->cursor_surface, CURSOR_SIZE / 2, CURSOR_SIZE / 2);
+	wl_display_flush(client->display);
+}
+
 static void handle_pointer_enter(void *data, struct wl_pointer *pointer,
 		uint32_t serial, struct wl_surface *surface, wl_fixed_t sx,
 		wl_fixed_t sy) {
+	struct client *client = data;
+
+	client->pointer_serial = serial;
+	client->has_pointer_serial = true;
+	cursor_apply(client);
 }
 
 static void handle_pointer_leave(void *data, struct wl_pointer *pointer,
@@ -1962,6 +2010,34 @@ static void handle_control_color(struct control_client *control, int argc,
 	redraw_and_reply(client, argv[0]);
 }
 
+/* `cursor RRGGBB|off`: the image this client sets for the pointer, which is what
+ * a game does instead of asking for a shape. The serial is the last enter's, so
+ * the request is the one the protocol allows and a compositor can judge it by
+ * the focus: a client the pointer is not over may still send it, and nothing
+ * may change. */
+static void handle_control_cursor(struct control_client *control, int argc,
+		char **argv, void *data) {
+	struct client *client = data;
+	bool has_alpha = false;
+
+	if (argc != 2) {
+		control_client_reply_err(control, argv[0], "usage: cursor RRGGBB|off");
+		return;
+	}
+	if (strcmp(argv[1], "off") == 0) {
+		client->cursor_hidden = true;
+		client->has_cursor_color = false;
+	} else if (parse_color(argv[1], &client->cursor_color, &has_alpha)) {
+		client->has_cursor_color = true;
+		client->cursor_hidden = false;
+	} else {
+		control_client_reply_err(control, argv[0], "usage: cursor RRGGBB|off");
+		return;
+	}
+	cursor_apply(client);
+	control_client_reply_ok(control, argv[0]);
+}
+
 /* `region X,Y,W,H`: the blur region of ext-background-effect-v1, in surface-local
  * coordinates, or 0,0,0,0 for "no effect" like --blur-region. */
 static void handle_control_region(struct control_client *control, int argc,
@@ -2413,6 +2489,19 @@ int main(int argc, char **argv) {
 				return 1;
 			}
 			client.has_key_color = true;
+		} else if (strcmp(argv[i], "--cursor") == 0 && i + 1 < argc) {
+			// The pointer image the client draws for itself: a game's crosshair
+			bool has_alpha = false;
+			if (strcmp(argv[++i], "off") == 0) {
+				client.cursor_hidden = true;
+			} else if (parse_color(argv[i], &client.cursor_color,
+					&has_alpha)) {
+				client.has_cursor_color = true;
+			} else {
+				fprintf(stderr, "test-toplevel: --cursor wants RRGGBB or"
+					" off\n");
+				return 1;
+			}
 		} else if (strcmp(argv[i], "--click-color") == 0 && i + 1 < argc) {
 			if (!parse_color(argv[++i], &client.click_color,
 					&client.click_has_alpha)) {
@@ -2524,6 +2613,7 @@ int main(int argc, char **argv) {
 				" [--layer-popup [--layer-popup-color RRGGBB[AA]]"
 				" [--layer-popup-size WxH]]]"
 				" [--key-color RRGGBB[AA]] [--click-color RRGGBB[AA]]"
+				" [--cursor RRGGBB|off]"
 				" [--text-input]"
 				" [--second-window RRGGBB[AA] [--second-size WxH]"
 				" [--second-dialog]] [--fixed]"
@@ -2740,6 +2830,8 @@ int main(int argc, char **argv) {
 		}
 		control_client_add_command(client.control, "color",
 			handle_control_color, &client);
+		control_client_add_command(client.control, "cursor",
+			handle_control_cursor, &client);
 		control_client_add_command(client.control, "region",
 			handle_control_region, &client);
 		control_client_add_command(client.control, "popup",
