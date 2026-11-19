@@ -97,7 +97,7 @@ class Channel:
 class Compositor:
     """A running compositor and the captures taken from it."""
 
-    def __init__(self, exe, width, height, renderer=None, args=None):
+    def __init__(self, exe, width, height, renderer=None, args=None, bus=None):
         self.runtime = tempfile.mkdtemp()
         os.chmod(self.runtime, 0o700)
         self.control_path = os.path.join(self.runtime, "control.sock")
@@ -115,6 +115,13 @@ class Compositor:
         env["UMBRELLA_HEIGHT"] = str(height)
         if renderer is not None:
             env["WLR_RENDERER"] = renderer
+        # Never the developer's own session bus: a compositor that answers for a
+        # name there would take the notifications of the desktop this test is
+        # running on. The default is an address with nothing on it, so a
+        # session bus is a thing a scenario asks for (`bus=`, with a daemon of
+        # its own) and not something it inherits
+        env["DBUS_SESSION_BUS_ADDRESS"] = bus if bus is not None else \
+            "unix:path=%s/bus" % self.runtime
 
         self.log_path = os.path.join(self.runtime, "log")
         self.log = open(self.log_path, "wb")
