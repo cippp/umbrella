@@ -2250,8 +2250,8 @@ static void handle_control_activate(struct control_client *control, int argc,
  * on one gets the second chance that arrival is. The buffer is drawn again because
  * the title is applied by the commit, and the reply waits for that commit to land
  * (a sync callback), not for a timer to say it might have. */
-static void handle_control_title(struct control_client *control, int argc,
-		char **argv, void *data) {
+static void control_title(struct control_client *control, int argc,
+		char **argv, void *data, bool redraw) {
 	struct client *client = data;
 	char title[512] = {0};
 
@@ -2272,7 +2272,27 @@ static void handle_control_title(struct control_client *control, int argc,
 	// Not kept: the array is this call's, and nothing after the first commit reads
 	// the field
 	xdg_toplevel_set_title(client->toplevel, title);
-	redraw_and_reply(client, argv[0]);
+	if (redraw) {
+		redraw_and_reply(client, argv[0]);
+		return;
+	}
+	// The request goes out on its own, ahead of the reply: a window can rename
+	// itself without drawing again, and the compositor hears it anyway
+	wl_display_flush(client->display);
+	control_client_reply_ok(control, argv[0]);
+}
+
+static void handle_control_title(struct control_client *control, int argc,
+		char **argv, void *data) {
+	control_title(control, argc, argv, data, true);
+}
+
+/* `title-only <text>`: the same rename, and no commit with it. A window that
+ * renames itself and draws nothing is what tells the compositor's own title
+ * handling from the redraw the next commit would do anyway */
+static void handle_control_title_only(struct control_client *control, int argc,
+		char **argv, void *data) {
+	control_title(control, argc, argv, data, false);
 }
 
 /* `app_id <id>`: the same, for the other half of what a rule matches on. */
@@ -2850,6 +2870,8 @@ int main(int argc, char **argv) {
 			handle_control_commit, &client);
 		control_client_add_command(client.control, "title",
 			handle_control_title, &client);
+		control_client_add_command(client.control, "title-only",
+			handle_control_title_only, &client);
 		control_client_add_command(client.control, "app_id",
 			handle_control_app_id, &client);
 	}
