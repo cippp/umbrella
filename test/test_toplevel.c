@@ -112,6 +112,7 @@
 #include "ext-background-effect-v1-client-protocol.h"
 #include "ext-foreign-toplevel-list-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
+#include "presentation-time-client-protocol.h"
 #include "server-decoration-client-protocol.h"
 #include "text-input-unstable-v3-client-protocol.h"
 #include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
@@ -215,6 +216,15 @@ struct client {
 	bool wants_fractional_scale;
 	struct wp_fractional_scale_manager_v1 *fractional_manager;
 	struct wp_fractional_scale_v1 *fractional_scale;
+	// wp-presentation: the feedback on a frame. `--presentation <path>` asks for
+	// one and writes what came back into that file, because an event with no
+	// picture of its own is invisible to a scenario that only reads frames
+	bool wants_presentation;
+	const char *presentation_path;
+	struct wp_presentation *presentation;
+	struct wl_callback *frame_callback;
+	int presentation_attempts;
+	bool presented;
 	// The first buffer has been committed: a preferred scale that arrives later
 	// has to be drawn with, and one that arrives earlier is drawn from already
 	bool mapped;
@@ -602,9 +612,51 @@ static bool draw_solid(struct client *client, struct wl_surface *surface,
 	return true;
 }
 
+static void request_presentation_feedback(struct client *client);
+static bool draw(struct client *client);
+
+/* wp-presentation again: the compositor reports a frame on the commit that
+ * carries the surface to an output, and a surface is paced by the frame
+ * callbacks its client asks for — a client that never asks for one is not
+ * animating, and its frame is discarded. This is the loop a browser runs: draw,
+ * ask for the next frame, draw again, until one of them is presented. The cap is
+ * there so a compositor that answers nothing ends the scenario instead of the
+ * scenario ending the machine. */
+static void handle_presentation_frame_done(void *data,
+		struct wl_callback *callback, uint32_t time) {
+	struct client *client = data;
+	wl_callback_destroy(callback);
+	client->frame_callback = NULL;
+	if (client->mapped && !client->presented) {
+		draw(client);
+	}
+}
+
+static const struct wl_callback_listener presentation_frame_listener = {
+	.done = handle_presentation_frame_done,
+};
+
 static bool draw(struct client *client) {
-	return draw_solid(client, client->surface, client->width, client->height,
-		client->color, client->has_alpha);
+	if (client->wants_presentation && client->presentation != NULL) {
+		// A feedback reports on the commit that follows it, so it is asked for
+		// before this draw's commit and not after it. Every redraw asks again,
+		// the way a browser does: a frame the compositor never drew is
+		// discarded, and the next one is the answer
+		request_presentation_feedback(client);
+	}
+	if (!draw_solid(client, client->surface, client->width, client->height,
+			client->color, client->has_alpha)) {
+		return false;
+	}
+	if (client->wants_presentation && client->presentation != NULL &&
+			client->frame_callback == NULL &&
+			client->presentation_attempts < 200) {
+		client->presentation_attempts++;
+		client->frame_callback = wl_surface_frame(client->surface);
+		wl_callback_add_listener(client->frame_callback,
+			&presentation_frame_listener, client);
+	}
+	return true;
 }
 
 /* --- a second window of the same program (`--second-window`) ------------- */
@@ -1304,6 +1356,56 @@ static const struct wp_fractional_scale_v1_listener fractional_scale_listener = 
 	.preferred_scale = handle_preferred_scale,
 };
 
+/* wp-presentation: what the compositor says about the frame it was given. The
+ * two events are the whole protocol for a client — `presented` once the buffer
+ * has been on an output, `discarded` when it never was — and neither is a pixel,
+ * so this writes them to the file `--presentation` names. A scenario reads that
+ * file: an empty one is a compositor that created no feedback, which is the
+ * failure this exists for. */
+static void handle_presented(void *data, struct wp_presentation_feedback *fb,
+		uint32_t tv_sec_hi, uint32_t tv_sec_lo, uint32_t tv_nsec,
+		uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags) {
+	struct client *client = data;
+	client->presented = true;
+	// Appended, not overwritten: a frame that a second commit supersedes before
+	// the compositor drew it is discarded, and the frame after it is the one that
+	// gets a presented — the file is the history of both
+	FILE *report = fopen(client->presentation_path, "a");
+	if (report != NULL) {
+		uint64_t sec = ((uint64_t)tv_sec_hi << 32) | tv_sec_lo;
+		uint64_t seq = ((uint64_t)seq_hi << 32) | seq_lo;
+		fprintf(report, "presented sec=%llu nsec=%u refresh=%u seq=%llu "
+			"flags=%u\n", (unsigned long long)sec, tv_nsec, refresh,
+			(unsigned long long)seq, flags);
+		fclose(report);
+	}
+	wp_presentation_feedback_destroy(fb);
+}
+
+static void handle_discarded(void *data, struct wp_presentation_feedback *fb) {
+	struct client *client = data;
+	FILE *report = fopen(client->presentation_path, "a");
+	if (report != NULL) {
+		fprintf(report, "discarded\n");
+		fclose(report);
+	}
+	wp_presentation_feedback_destroy(fb);
+}
+
+static const struct wp_presentation_feedback_listener presentation_listener = {
+	.presented = handle_presented,
+	.discarded = handle_discarded,
+};
+
+/* A feedback reports on the commit that follows it, so this is called before a
+ * draw and not after one. */
+static void request_presentation_feedback(struct client *client) {
+	struct wp_presentation_feedback *feedback =
+		wp_presentation_feedback(client->presentation, client->surface);
+	wp_presentation_feedback_add_listener(feedback, &presentation_listener,
+		client);
+}
+
 /* Hands the region to the compositor: a rectangle of the surface, in its own
  * coordinates, or NULL for "no effect". The region is destroyed right after the
  * call on purpose — the protocol says the request copies it, and a scenario that
@@ -1438,6 +1540,9 @@ static void handle_global(void *data, struct wl_registry *registry, uint32_t nam
 			== 0) {
 		client->bg_effect_manager = wl_registry_bind(registry, name,
 			&ext_background_effect_manager_v1_interface, 1);
+			} else if (strcmp(interface, wp_presentation_interface.name) == 0) {
+		client->presentation = wl_registry_bind(registry, name,
+			&wp_presentation_interface, 1);
 	} else if (strcmp(interface, wp_fractional_scale_manager_v1_interface.name)
 			== 0) {
 		client->fractional_manager = wl_registry_bind(registry, name,
@@ -2540,6 +2645,11 @@ int main(int argc, char **argv) {
 		} else if (strcmp(argv[i], "--fractional-scale") == 0) {
 			// The compositor decides, as it does for a real client
 			client.wants_fractional_scale = true;
+		} else if (strcmp(argv[i], "--presentation") == 0 && i + 1 < argc) {
+			// Where `presented` and `discarded` are written: one line, and
+			// the file is the only place a scenario can see them
+			client.wants_presentation = true;
+			client.presentation_path = argv[++i];
 		} else if (strcmp(argv[i], "--app-id") == 0 && i + 1 < argc) {
 			client.app_id = argv[++i];
 		} else if (strcmp(argv[i], "--title") == 0 && i + 1 < argc) {
@@ -2640,7 +2750,8 @@ int main(int argc, char **argv) {
 				" [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]"
 				" [--subsurface WxH@X,Y:RRGGBB[AA]] [--geometry X,Y,WxH]"
 				" [--decoration | --kde-decoration]"
-				" [--scale N] [--fractional-scale] [--log-states]"
+				" [--scale N] [--fractional-scale] [--presentation FILE]"
+				" [--log-states]"
 				" [--log-globals]\n", argv[0]);
 			return 1;
 		}
@@ -2697,6 +2808,10 @@ int main(int argc, char **argv) {
 		if (!client.has_geometry) {
 			wl_subsurface_set_desync(client.subsurface);
 		}
+	}
+	if (client.wants_presentation && client.presentation == NULL) {
+		fprintf(stderr, "test-toplevel: no wp_presentation\n");
+		return 1;
 	}
 	if (client.wants_fractional_scale) {
 		if (client.fractional_manager == NULL) {

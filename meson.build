@@ -107,6 +107,24 @@ fractional_scale_private_code = custom_target(
 	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+# wp-presentation: the feedback a client gets on a frame. It is stable, and the
+# client prints what it was told (the refresh interval and the sequence number)
+# so a scenario can assert on it: a compositor that never sends `presented`
+# leaves the file empty, and a pixel probe cannot see the difference
+presentation_xml = wl_protocol_dir / 'stable/presentation-time/presentation-time.xml'
+presentation_client_header = custom_target(
+	'presentation-time-client-header',
+	input: presentation_xml,
+	output: 'presentation-time-client-protocol.h',
+	command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+presentation_private_code = custom_target(
+	'presentation-time-private-code',
+	input: presentation_xml,
+	output: 'presentation-time-protocol.c',
+	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
 # xdg-activation-v1 is staging, and the test client asks for a window to be
 # brought forward with it (the `activate` command): a compositor that implements
 # the global has a policy to answer, and this is the only way a scenario can ask
@@ -246,6 +264,8 @@ test_toplevel = executable(
 		ftl_private_code,
 		fractional_scale_client_header,
 		fractional_scale_private_code,
+		presentation_client_header,
+		presentation_private_code,
 		activation_client_header,
 		activation_private_code,
 		decoration_client_header,
