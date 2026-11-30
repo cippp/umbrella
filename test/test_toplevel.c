@@ -14,6 +14,7 @@
  *                 [--subsurface WxH@X,Y:RRGGBB[AA]]
  *                 [--geometry X,Y,WxH]
  *                 [--decoration | --kde-decoration]
+ *                 [--idle-notify MS]
  *                 [--scale N] [--fractional-scale] [--shrink WxH]
  *                 [--log-states] [--log-globals] [--log-toplevels]
  *
@@ -111,6 +112,7 @@
 #include "control_client.h"
 #include "ext-background-effect-v1-client-protocol.h"
 #include "ext-foreign-toplevel-list-v1-client-protocol.h"
+#include "ext-idle-notify-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
 #include "presentation-time-client-protocol.h"
 #include "server-decoration-client-protocol.h"
@@ -378,6 +380,14 @@ struct client {
 	struct zxdg_toplevel_decoration_v1 *decoration;
 	struct org_kde_kwin_server_decoration_manager *kde_decoration_manager;
 	struct org_kde_kwin_server_decoration *kde_decoration;
+
+	// `--idle-notify MS`: one ext-idle-notify notification on the seat, and the
+	// two events printed as they arrive (`umbrella: idle`, `umbrella:
+	// idle-resumed`) — a scenario reads them out of the log, since nothing on
+	// the screen says idle
+	int idle_timeout;
+	struct ext_idle_notifier_v1 *idle_notifier;
+	struct ext_idle_notification_v1 *idle_notification;
 
 	// A subsurface inside the window: a second surface of the same window, in
 	// the parent's tree, which is what makes the window more than one buffer
@@ -1019,6 +1029,41 @@ static void maybe_create_text_input(struct client *client) {
 		client);
 }
 
+/* --- idle: what the session's clock says -------------------------------- */
+
+static void handle_idle_idled(void *data, struct ext_idle_notification_v1 *note) {
+	struct client *client = data;
+	printf("umbrella: idle %d\n", client->idle_timeout);
+	fflush(stdout);
+}
+
+static void handle_idle_resumed(void *data,
+		struct ext_idle_notification_v1 *note) {
+	struct client *client = data;
+	printf("umbrella: idle-resumed %d\n", client->idle_timeout);
+	fflush(stdout);
+}
+
+static const struct ext_idle_notification_v1_listener idle_listener = {
+	.idled = handle_idle_idled,
+	.resumed = handle_idle_resumed,
+};
+
+/* The notification needs both the global and the seat, and they are announced in
+ * either order: the second of the two to arrive is what makes it. A client that
+ * asked for none has nothing here, which is every other scenario's case */
+static void maybe_create_idle_notification(struct client *client) {
+	if (client->idle_timeout <= 0 || client->idle_notification != NULL
+			|| client->idle_notifier == NULL || client->seat == NULL) {
+		return;
+	}
+	client->idle_notification = ext_idle_notifier_v1_get_idle_notification(
+		client->idle_notifier, (uint32_t)client->idle_timeout,
+		client->seat);
+	ext_idle_notification_v1_add_listener(client->idle_notification,
+		&idle_listener, client);
+}
+
 /* --- the seat: what arrives when someone types or clicks ----------------- */
 
 /* The surface repaints itself in the colour of the input it just got. Both
@@ -1555,6 +1600,11 @@ static void handle_global(void *data, struct wl_registry *registry, uint32_t nam
 			org_kde_kwin_server_decoration_manager_interface.name) == 0) {
 		client->kde_decoration_manager = wl_registry_bind(registry, name,
 			&org_kde_kwin_server_decoration_manager_interface, 1);
+	} else if (strcmp(interface, ext_idle_notifier_v1_interface.name) == 0) {
+		// One version of the protocol: a notification object and its two events
+		client->idle_notifier = wl_registry_bind(registry, name,
+			&ext_idle_notifier_v1_interface, 1);
+		maybe_create_idle_notification(client);
 	} else if (strcmp(interface, wl_seat_interface.name) == 0) {
 		// 5 is where the pointer's frame and axis_source are, which is the
 		// newest event this client's listener has an answer for
@@ -1563,6 +1613,7 @@ static void handle_global(void *data, struct wl_registry *registry, uint32_t nam
 		wl_seat_add_listener(client->seat, &seat_listener, client);
 		maybe_create_text_input(client);
 		maybe_create_data_device(client);
+		maybe_create_idle_notification(client);
 	} else if (strcmp(interface, wl_data_device_manager_interface.name) == 0) {
 		// 3 is where drag-and-drop's actions are; a copy needs only the first
 		// version's requests, and the bind stops at 3
@@ -2717,6 +2768,8 @@ int main(int argc, char **argv) {
 			client.wants_decoration = true;
 		} else if (strcmp(argv[i], "--kde-decoration") == 0) {
 			client.wants_kde_decoration = true;
+		} else if (strcmp(argv[i], "--idle-notify") == 0 && i + 1 < argc) {
+			client.idle_timeout = atoi(argv[++i]);
 		} else if (strcmp(argv[i], "--geometry") == 0 && i + 1 < argc) {
 			if (!parse_box(argv[++i], &client.geometry)) {
 				fprintf(stderr, "test-toplevel: --geometry wants X,Y,WxH\n");
@@ -2750,6 +2803,7 @@ int main(int argc, char **argv) {
 				" [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]"
 				" [--subsurface WxH@X,Y:RRGGBB[AA]] [--geometry X,Y,WxH]"
 				" [--decoration | --kde-decoration]"
+				" [--idle-notify MS]"
 				" [--scale N] [--fractional-scale] [--presentation FILE]"
 				" [--log-states]"
 				" [--log-globals]\n", argv[0]);

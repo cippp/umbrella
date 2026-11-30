@@ -89,6 +89,22 @@ ftl_private_code = custom_target(
 	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+# ext-idle-notify-v1: the notification a locker's daemon asks for. Only the client
+# side is generated here — the compositor's is wlroots' `wlr_idle_notify_v1`
+idle_xml = wl_protocol_dir / 'staging/ext-idle-notify/ext-idle-notify-v1.xml'
+idle_client_header = custom_target(
+	'ext-idle-notify-client-header',
+	input: idle_xml,
+	output: 'ext-idle-notify-v1-client-protocol.h',
+	command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+idle_private_code = custom_target(
+	'ext-idle-notify-private-code',
+	input: idle_xml,
+	output: 'ext-idle-notify-v1-protocol.c',
+	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
 # wp-fractional-scale-v1 is staging too, and the test client speaks both sides of
 # its one event: the compositor sends a preferred scale (wlroots' own
 # `wlr_fractional_scale_manager_v1` is on the server side), and the client picks
@@ -266,6 +282,8 @@ test_toplevel = executable(
 		fractional_scale_private_code,
 		presentation_client_header,
 		presentation_private_code,
+		idle_client_header,
+		idle_private_code,
 		activation_client_header,
 		activation_private_code,
 		decoration_client_header,
