@@ -105,6 +105,23 @@ idle_private_code = custom_target(
 	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+# idle-inhibit-unstable-v1: the other end of the same clock — a client that says
+# it must not go idle. Only the client side here: the compositor's is wlroots'
+# `wlr_idle_inhibit_v1`
+idle_inhibit_xml = wl_protocol_dir / 'unstable/idle-inhibit/idle-inhibit-unstable-v1.xml'
+idle_inhibit_client_header = custom_target(
+	'idle-inhibit-client-header',
+	input: idle_inhibit_xml,
+	output: 'idle-inhibit-unstable-v1-client-protocol.h',
+	command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+idle_inhibit_private_code = custom_target(
+	'idle-inhibit-private-code',
+	input: idle_inhibit_xml,
+	output: 'idle-inhibit-unstable-v1-protocol.c',
+	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
 # wp-fractional-scale-v1 is staging too, and the test client speaks both sides of
 # its one event: the compositor sends a preferred scale (wlroots' own
 # `wlr_fractional_scale_manager_v1` is on the server side), and the client picks
@@ -284,6 +301,8 @@ test_toplevel = executable(
 		presentation_private_code,
 		idle_client_header,
 		idle_private_code,
+		idle_inhibit_client_header,
+		idle_inhibit_private_code,
 		activation_client_header,
 		activation_private_code,
 		decoration_client_header,

@@ -14,7 +14,7 @@
  *                 [--subsurface WxH@X,Y:RRGGBB[AA]]
  *                 [--geometry X,Y,WxH]
  *                 [--decoration | --kde-decoration]
- *                 [--idle-notify MS]
+ *                 [--idle-notify MS] [--idle-inhibit]
  *                 [--scale N] [--fractional-scale] [--shrink WxH]
  *                 [--log-states] [--log-globals] [--log-toplevels]
  *
@@ -117,6 +117,7 @@
 #include "ext-background-effect-v1-client-protocol.h"
 #include "ext-foreign-toplevel-list-v1-client-protocol.h"
 #include "ext-idle-notify-v1-client-protocol.h"
+#include "idle-inhibit-unstable-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
 #include "presentation-time-client-protocol.h"
 #include "server-decoration-client-protocol.h"
@@ -396,8 +397,16 @@ struct client {
 	// idle-resumed`) — a scenario reads them out of the log, since nothing on
 	// the screen says idle
 	int idle_timeout;
+	// ...and `--idle-inhibit`: the other direction of the same clock, a client
+	// that says it must not go idle, made with the first buffer
 	struct ext_idle_notifier_v1 *idle_notifier;
 	struct ext_idle_notification_v1 *idle_notification;
+	// `--idle-inhibit`: the other side of the clock, a client that says it must
+	// not go idle. Made with the first buffer, like a player that inhibits once
+	// it has something to play
+	bool wants_idle_inhibit;
+	struct zwp_idle_inhibit_manager_v1 *idle_inhibit_manager;
+	struct zwp_idle_inhibitor_v1 *idle_inhibitor;
 
 	// A subsurface inside the window: a second surface of the same window, in
 	// the parent's tree, which is what makes the window more than one buffer
@@ -657,6 +666,14 @@ static const struct wl_callback_listener presentation_frame_listener = {
 };
 
 static bool draw(struct client *client) {
+	// The inhibitor is made with the first buffer: a player inhibits once it has
+	// something to play, and the compositor only counts an inhibitor whose
+	// surface is drawn
+	if (client->wants_idle_inhibit && client->idle_inhibitor == NULL
+			&& client->idle_inhibit_manager != NULL) {
+		client->idle_inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(
+			client->idle_inhibit_manager, client->surface);
+	}
 	if (client->wants_presentation && client->presentation != NULL) {
 		// A feedback reports on the commit that follows it, so it is asked for
 		// before this draw's commit and not after it. Every redraw asks again,
@@ -1615,6 +1632,10 @@ static void handle_global(void *data, struct wl_registry *registry, uint32_t nam
 		client->idle_notifier = wl_registry_bind(registry, name,
 			&ext_idle_notifier_v1_interface, 1);
 		maybe_create_idle_notification(client);
+	} else if (strcmp(interface,
+			zwp_idle_inhibit_manager_v1_interface.name) == 0) {
+		client->idle_inhibit_manager = wl_registry_bind(registry, name,
+			&zwp_idle_inhibit_manager_v1_interface, 1);
 	} else if (strcmp(interface, wl_seat_interface.name) == 0) {
 		// 5 is where the pointer's frame and axis_source are, which is the
 		// newest event this client's listener has an answer for
@@ -2623,6 +2644,8 @@ int main(int argc, char **argv) {
 			client.has_popup = true;
 			client.popup_toggle = true;
 			client.has_toggle = true;
+		} else if (strcmp(argv[i], "--idle-inhibit") == 0) {
+			client.wants_idle_inhibit = true;
 		} else if (strcmp(argv[i], "--popup-subsurface") == 0) {
 			client.popup_subsurface = true;
 		} else if (strcmp(argv[i], "--popup-outside") == 0) {
@@ -2848,7 +2871,7 @@ int main(int argc, char **argv) {
 				" [--blur-region X,Y,W,H [--blur-region-toggle X,Y,W,H]]"
 				" [--subsurface WxH@X,Y:RRGGBB[AA]] [--geometry X,Y,WxH]"
 				" [--decoration | --kde-decoration]"
-				" [--idle-notify MS]"
+				" [--idle-notify MS] [--idle-inhibit]"
 				" [--scale N] [--fractional-scale] [--presentation FILE]"
 				" [--log-states]"
 				" [--log-globals]\n", argv[0]);
