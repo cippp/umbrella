@@ -17,7 +17,7 @@ harness, not with golden images.
 
 ## Build and run
 
-It needs an installed `wlroots-0.21` with the effects (`dwl2-wlroots`, branch
+It needs an installed `wlrain-0.21` with the effects (`dwl2-wlroots`, branch
 `cippp`), wayland, wayland-protocols, pixman and Vulkan/EGL headers:
 
 ```sh

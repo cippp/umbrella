@@ -15,7 +15,7 @@ project(
 
 cc = meson.get_compiler('c')
 
-wlroots_dep = dependency('wlroots-0.21')
+wlroots_dep = dependency('wlrain-0.21')
 wayland_server_dep = dependency('wayland-server')
 wayland_client_dep = dependency('wayland-client')
 pixman_dep = dependency('pixman-1')
