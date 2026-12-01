@@ -41,7 +41,11 @@
  * instead of changing the colour, so the scenario can watch that area being
  * redrawn. `--popup-outside` places it below the parent, aligned to its left
  * edge, so what is behind it is the wallpaper and not the window's own content:
- * that is the popup whose blur the compositor draws.
+ * that is the popup whose blur the compositor draws. `--popup-subsurface` paints
+ * the menu in a subsurface of the popup's surface and leaves a transparent
+ * placeholder in the popup itself, which is how Firefox draws a menu: a
+ * compositor that rounds the popup has to round the buffer that reaches its
+ * edges and not the placeholder.
  *
  * `--blur-region` is the client's half of ext-background-effect-v1: the window
  * asks the compositor to blur the backdrop of a rectangle of its own surface
@@ -352,6 +356,12 @@ struct client {
 	// Below the parent instead of over it, so the wallpaper is behind it: the
 	// backdrop a menu's own blur has to sample (dwl's --popup-outside)
 	bool popup_outside;
+	// The menu painted in a subsurface of the popup's surface, which keeps a
+	// transparent placeholder: the way Firefox draws a menu, and the case a
+	// compositor's own rounding has to follow (`--popup-subsurface`)
+	bool popup_subsurface;
+	struct wl_surface *popup_sub_surface;
+	struct wl_subsurface *popup_sub_surface_handle;
 
 	// A submenu: a popup whose parent is the popup, a level 2 menu. It is created
 	// once the popup has a configure, because it hangs off the popup's size
@@ -1989,6 +1999,30 @@ static const struct xdg_popup_listener popup_listener = {
  * separate node in the scene, over the window, which is what makes a scenario
  * look at what a surface hiding part of the backdrop did to the damage. */
 static bool draw_popup(struct client *client) {
+	if (client->popup_subsurface) {
+		// The content in a subsurface and a transparent pixel in the popup
+		// itself: a surface has to have a buffer to be mapped, and a menu drawn
+		// this way says nothing about its size through the popup's own buffer
+		if (client->popup_sub_surface == NULL) {
+			client->popup_sub_surface =
+				wl_compositor_create_surface(client->compositor);
+			client->popup_sub_surface_handle = wl_subcompositor_get_subsurface(
+				client->subcompositor, client->popup_sub_surface,
+				client->popup_surface);
+			wl_subsurface_set_position(client->popup_sub_surface_handle, 0, 0);
+			wl_subsurface_set_desync(client->popup_sub_surface_handle);
+		}
+		if (!draw_solid(client, client->popup_surface, 1, 1, 0x00000000, true)) {
+			return false;
+		}
+		if (!draw_solid(client, client->popup_sub_surface, client->popup_width,
+				client->popup_height, client->popup_color,
+				client->popup_has_alpha)) {
+			return false;
+		}
+		client->popup_visible = true;
+		return true;
+	}
 	if (!draw_solid(client, client->popup_surface, client->popup_width,
 			client->popup_height, client->popup_color,
 			client->popup_has_alpha)) {
@@ -2103,6 +2137,14 @@ static void destroy_popup(struct client *client) {
 	if (client->popup_xdg_surface != NULL) {
 		xdg_surface_destroy(client->popup_xdg_surface);
 		client->popup_xdg_surface = NULL;
+	}
+	if (client->popup_sub_surface_handle != NULL) {
+		wl_subsurface_destroy(client->popup_sub_surface_handle);
+		client->popup_sub_surface_handle = NULL;
+	}
+	if (client->popup_sub_surface != NULL) {
+		wl_surface_destroy(client->popup_sub_surface);
+		client->popup_sub_surface = NULL;
 	}
 	if (client->popup_surface != NULL) {
 		wl_surface_destroy(client->popup_surface);
@@ -2581,6 +2623,8 @@ int main(int argc, char **argv) {
 			client.has_popup = true;
 			client.popup_toggle = true;
 			client.has_toggle = true;
+		} else if (strcmp(argv[i], "--popup-subsurface") == 0) {
+			client.popup_subsurface = true;
 		} else if (strcmp(argv[i], "--popup-outside") == 0) {
 			// A placement, not a popup of its own: --popup still asks for one
 			client.popup_outside = true;
@@ -2788,7 +2832,8 @@ int main(int argc, char **argv) {
 		} else {
 			fprintf(stderr, "usage: %s [--size WxH] [--color RRGGBB[AA]]"
 				" [--shrink WxH] [--toggle RRGGBB[AA]] [--popup [--popup-toggle]"
-				" [--popup-outside] [--popup-color RRGGBB[AA]]"
+				" [--popup-outside] [--popup-subsurface]"
+				" [--popup-color RRGGBB[AA]]"
 				" [--popup-size WxH] [--submenu RRGGBB[AA]]]"
 				" [--layer-shell [--anchor EDGE]"
 				" [--margin N] [--layer L]"
@@ -2831,6 +2876,10 @@ int main(int argc, char **argv) {
 	}
 	if (client.has_layer_popup && !client.use_layer_shell) {
 		fprintf(stderr, "test-toplevel: --layer-popup needs --layer-shell\n");
+		return 1;
+	}
+	if (client.popup_subsurface && client.subcompositor == NULL) {
+		fprintf(stderr, "test-toplevel: no wl_subcompositor\n");
 		return 1;
 	}
 
