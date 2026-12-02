@@ -122,6 +122,22 @@ idle_inhibit_private_code = custom_target(
 	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
 )
 
+# ext-session-lock-v1 is staging, and the lock client is the only thing here that
+# speaks it: test-lock takes a lock, paints its surface one colour and ends it
+session_lock_xml = wl_protocol_dir / 'staging/ext-session-lock/ext-session-lock-v1.xml'
+session_lock_client_header = custom_target(
+	'ext-session-lock-client-header',
+	input: session_lock_xml,
+	output: 'ext-session-lock-v1-client-protocol.h',
+	command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+session_lock_private_code = custom_target(
+	'ext-session-lock-private-code',
+	input: session_lock_xml,
+	output: 'ext-session-lock-v1-protocol.c',
+	command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
 # wp-fractional-scale-v1 is staging too, and the test client speaks both sides of
 # its one event: the compositor sends a preferred scale (wlroots' own
 # `wlr_fractional_scale_manager_v1` is on the server side), and the client picks
@@ -315,6 +331,18 @@ test_toplevel = executable(
 		foreign_toplevel_private_code,
 	],
 	dependencies: [wayland_client_dep, control_client_dep],
+)
+
+# The locker: a client and not a window, so it is not a mode of the one above —
+# it draws nothing but the lock's own surface and has no toplevel to ask for
+test_lock = executable(
+	'test-lock',
+	[
+		'test/test_lock.c',
+		session_lock_client_header,
+		session_lock_private_code,
+	],
+	dependencies: [wayland_client_dep],
 )
 
 subdir('test')
