@@ -95,6 +95,12 @@
  * the box it is given when it was told. Nothing is printed without the flag, so
  * the other scenarios' logs stay what they were.
  *
+ * `XDG_ACTIVATION_TOKEN` in the environment is the launcher's promise that this
+ * window was asked for: the client activates itself with that token as soon as
+ * it is on screen, which is what a toolkit does with it and what makes a
+ * program started from a launcher come up focused. Nothing is printed without
+ * the variable, so an ordinary window is an ordinary window.
+ *
  * It exits on its own when the compositor goes away, so a scenario can kill the
  * compositor and be sure nothing is left behind.
  */
@@ -2438,6 +2444,23 @@ static const struct xdg_activation_token_v1_listener token_listener = {
 	.done = handle_token_done,
 };
 
+/* The token a launcher put in the environment, used the way a toolkit uses it:
+ * an activation with a string this client did not invent, on the surface that
+ * has just gone on screen. The compositor is the one that decides — a token it
+ * never handed out is refused — so a scenario reads the focus and the log. */
+static void activate_from_environment(struct client *client) {
+	const char *token = getenv("XDG_ACTIVATION_TOKEN");
+
+	if (token == NULL || *token == '\0' || client->activation == NULL
+			|| client->surface == NULL) {
+		return;
+	}
+	xdg_activation_v1_activate(client->activation, token, client->surface);
+	wl_display_flush(client->display);
+	printf("test-toplevel: activation with XDG_ACTIVATION_TOKEN\n");
+	fflush(stdout);
+}
+
 /* `activate`: this window asks to be brought forward, the way a toolkit does
  * when a notification is clicked. The reply says the request went out; whether
  * the window got the focus is the compositor's answer, and a scenario reads it
@@ -3069,6 +3092,7 @@ int main(int argc, char **argv) {
 
 	printf("test-toplevel: mapped %dx%d\n", client.width, client.height);
 	fflush(stdout);
+	activate_from_environment(&client);
 
 	if (client.has_popup && !client.use_layer_shell) {
 		// Only after the window has a buffer, and after the compositor has seen
