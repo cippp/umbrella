@@ -307,6 +307,15 @@ struct client {
 	// compositor down when it answered with a configure
 	bool maximize_early;
 
+	// `--maximize-late`: the request goes out after the first configure and
+	// before the buffer, and the configure that answers it is then ignored —
+	// the window maps at its own size in a state it asked for. That is what a
+	// browser with a saved maximized window does (Vivaldi maps 1346x1258 into
+	// a maximize), and the compositor has to ask again once it is on screen
+	bool maximize_late;
+	bool keep_size_once;
+	int configures;
+
 	// `--list-toplevels`: this client is a bar, and it prints the windows the
 	// compositor has (foreign-toplevel-management) instead of drawing one
 	bool list_toplevels;
@@ -522,8 +531,15 @@ static void handle_toplevel_configure(void *data, struct xdg_toplevel *toplevel,
 		int32_t width, int32_t height, struct wl_array *states) {
 	struct client *client = data;
 
+	client->configures++;
 	if (client->log_states) {
 		log_toplevel_states(states);
+	}
+	// The one configure whose size this window does not take: the answer to its
+	// own state request, sent after it had already sized itself (`--maximize-late`)
+	if (client->keep_size_once) {
+		client->keep_size_once = false;
+		return;
 	}
 	// The window this client draws is its own business: a shortcut of the size
 	// it was given, but never nothing
@@ -2714,6 +2730,8 @@ int main(int argc, char **argv) {
 			client.list_toplevels = true;
 		} else if (strcmp(argv[i], "--maximize-early") == 0) {
 			client.maximize_early = true;
+		} else if (strcmp(argv[i], "--maximize-late") == 0) {
+			client.maximize_late = true;
 		} else if (strcmp(argv[i], "--fixed") == 0) {
 			// A window whose size is its own: `min_size == max_size`, which is
 			// what a toolkit sets on a window that has one size (gcr's password
@@ -3065,6 +3083,20 @@ int main(int argc, char **argv) {
 		if (wl_display_dispatch(client.display) < 0) {
 			fprintf(stderr, "test-toplevel: the compositor went away\n");
 			return 1;
+		}
+	}
+	if (client.maximize_late && !client.use_layer_shell) {
+		// After the first configure and before the buffer: the request is
+		// answered with a configure, and this window is one that has already
+		// sized itself — it ignores that size and maps in the state
+		int before = client.configures;
+		xdg_toplevel_set_maximized(client.toplevel);
+		client.keep_size_once = true;
+		while (client.configures == before) {
+			if (wl_display_dispatch(client.display) < 0) {
+				fprintf(stderr, "test-toplevel: the compositor went away\n");
+				return 1;
+			}
 		}
 	}
 	if (client.has_geometry && !client.use_layer_shell) {
