@@ -238,6 +238,9 @@ struct client {
 	struct wl_callback *frame_callback;
 	int presentation_attempts;
 	bool presented;
+	// `--video`: draw a new buffer on every frame callback, the way a player
+	// does while it plays — a window whose content changes every frame
+	bool video;
 	// The first buffer has been committed: a preferred scale that arrives later
 	// has to be drawn with, and one that arrives earlier is drawn from already
 	bool mapped;
@@ -687,6 +690,20 @@ static const struct wl_callback_listener presentation_frame_listener = {
 	.done = handle_presentation_frame_done,
 };
 
+static void handle_video_frame_done(void *data, struct wl_callback *callback,
+		uint32_t time) {
+	struct client *client = data;
+	wl_callback_destroy(callback);
+	client->frame_callback = NULL;
+	if (client->mapped) {
+		draw(client);
+	}
+}
+
+static const struct wl_callback_listener video_frame_listener = {
+	.done = handle_video_frame_done,
+};
+
 static bool draw(struct client *client) {
 	// The inhibitor is made with the first buffer: a player inhibits once it has
 	// something to play, and the compositor only counts an inhibitor whose
@@ -714,6 +731,11 @@ static bool draw(struct client *client) {
 		client->frame_callback = wl_surface_frame(client->surface);
 		wl_callback_add_listener(client->frame_callback,
 			&presentation_frame_listener, client);
+	}
+	if (client->video && client->frame_callback == NULL) {
+		client->frame_callback = wl_surface_frame(client->surface);
+		wl_callback_add_listener(client->frame_callback,
+			&video_frame_listener, client);
 	}
 	return true;
 }
@@ -2685,6 +2707,9 @@ int main(int argc, char **argv) {
 			client.has_toggle = true;
 		} else if (strcmp(argv[i], "--idle-inhibit") == 0) {
 			client.wants_idle_inhibit = true;
+		} else if (strcmp(argv[i], "--video") == 0) {
+			// A window whose content changes every frame, like a video player
+			client.video = true;
 		} else if (strcmp(argv[i], "--popup-subsurface") == 0) {
 			client.popup_subsurface = true;
 		} else if (strcmp(argv[i], "--popup-outside") == 0) {
