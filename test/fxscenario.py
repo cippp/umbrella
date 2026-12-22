@@ -12,6 +12,7 @@ have — a dwl scenario that floats or resizes a window omits those steps here
 because every window of umbrella is floating at the size its buffer has.
 """
 
+import glob
 import os
 import shutil
 import socket
@@ -19,6 +20,23 @@ import subprocess
 import sys
 import tempfile
 import time
+
+
+# The Vulkan loader finds its ICD manifests through XDG_DATA_HOME and
+# XDG_DATA_DIRS. A scenario that points those at an empty tree so the menu and
+# the bar see only its own .desktop entries would hide the GPU as well, so the
+# manifests of the session the harness started in are kept here and handed to
+# the compositor through VK_DRIVER_FILES
+_VULKAN_ICDS = []
+for _home in (os.environ.get("XDG_DATA_HOME"),):
+    if _home:
+        _VULKAN_ICDS += sorted(glob.glob(os.path.join(_home, "vulkan",
+                                                      "icd.d", "*.json")))
+for _base in (os.environ.get("XDG_DATA_DIRS")
+              or "/usr/local/share:/usr/share").split(":"):
+    if _base:
+        _VULKAN_ICDS += sorted(glob.glob(os.path.join(_base, "vulkan",
+                                                      "icd.d", "*.json")))
 
 
 class ScenarioError(Exception):
@@ -115,6 +133,11 @@ class Compositor:
         env["UMBRELLA_HEIGHT"] = str(height)
         if renderer is not None:
             env["WLR_RENDERER"] = renderer
+        # the ICDs the loader would find through the session's XDG dirs, not
+        # the scenario's empty ones
+        if ("VK_DRIVER_FILES" not in env and "VK_ICD_FILENAMES" not in env
+                and _VULKAN_ICDS):
+            env["VK_DRIVER_FILES"] = ":".join(_VULKAN_ICDS)
         # Never the developer's own session bus: a compositor that answers for a
         # name there would take the notifications of the desktop this test is
         # running on. The default is an address with nothing on it, so a
