@@ -222,7 +222,14 @@ static int handle_listen_readable(int fd, uint32_t mask, void *data) {
 	}
 	if (control->client_fd >= 0) {
 		// One connection at a time: a second harness on the same socket would
-		// interleave its commands with the first one's replies
+		// interleave its commands with the first one's replies. The second
+		// one is answered with `ERR busy` before the close, so a script that
+		// was too early can tell a busy channel from a compositor that is
+		// gone (the close alone read as "no reply")
+		static const char busy[] = "ERR busy\n";
+		ssize_t ignored = send(client, busy, sizeof(busy) - 1,
+			MSG_NOSIGNAL);
+		(void)ignored;
 		close(client);
 		return 0;
 	}
