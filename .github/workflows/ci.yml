@@ -14,30 +14,14 @@ jobs:
       # This project is built against the wlroots fork, not against the distro's
       # wlroots: the effects, the protocol and wlr_scene_decoration only exist
       # there. Locally `subprojects/wlroots` is a symlink to the sibling
-      # checkout; on a runner the fork comes from its own repository. The
-      # default GITHUB_TOKEN is scoped to this repository, so it cannot read the
-      # fork: this job uses a deploy key, read-only on that repository, and says
-      # so when it is missing instead of failing later with "Repository not
-      # found".
-      - name: Check for the key that can read the wlroots fork
-        env:
-          KEY: ${{ secrets.WLROOTS_DEPLOY_KEY }}
-        run: |
-          if [ -z "$KEY" ]; then
-            echo "::error::WLROOTS_DEPLOY_KEY is not set. The wlroots fork is" \
-              "private and the default GITHUB_TOKEN only reads this repository." \
-              "Add a read-only deploy key of wlrain as a repository" \
-              "secret, or make the fork public."
-            exit 1
-          fi
-
+      # checkout; on a runner the fork comes from its own public repository, so
+      # the default token of actions/checkout reads it without a key.
       - name: Check out the wlroots fork
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/wlrain
           ref: cippp
           path: .wlroots-fork
-          ssh-key: ${{ secrets.WLROOTS_DEPLOY_KEY }}
 
       - name: Install dependencies
         run: |
@@ -148,25 +132,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check for the key that can read the wlroots fork
-        env:
-          KEY: ${{ secrets.WLROOTS_DEPLOY_KEY }}
-        run: |
-          if [ -z "$KEY" ]; then
-            echo "::error::WLROOTS_DEPLOY_KEY is not set. The wlroots fork is" \
-              "private and the default GITHUB_TOKEN only reads this repository." \
-              "Add a read-only deploy key of wlrain as a repository" \
-              "secret, or make the fork public."
-            exit 1
-          fi
-
       - name: Check out the wlroots fork
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/wlrain
           ref: cippp
           path: .wlroots-fork
-          ssh-key: ${{ secrets.WLROOTS_DEPLOY_KEY }}
 
       # The PPA replaces the Mesa the runner ships: adding it before the package
       # list below is what makes `libgl1-mesa-dri` and `mesa-vulkan-drivers`
