@@ -1,26 +1,28 @@
 # umbrella
 
-The test compositor for the effects in
-[`dwl2-wlroots`](https://github.com/cippp/dwl2-wlroots): a small wlroots
-compositor with a control channel, built to make one effect measurable at a
-time.
+The test compositor and harness for the effects in
+[`wlrain`](https://github.com/cippp/wlrain): a small wlroots compositor with a
+control channel, built to make one effect measurable at a time.
 
 A scenario starts the compositor headless, drives it over a Unix socket
-(`set_effects`, `spawn_client`, `move`, `animate`, `dump`, `perf_frame`, …), reads back the
-frames it captured and asserts on pixels. The scenarios are dwl's
-(`dwl/tests/scenarios`) ported one by one; what dwl cannot express — a partial
-capture, a second output, a window that changes its buffer — is a command here.
+(`set_effects`, `spawn_client`, `move`, `animate`, `dump`, `perf_frame`, …),
+reads back the frames it captured and asserts on pixels. The scenarios live in
+`test/`; the Python harness is `test/fxscenario.py` and needs only the standard
+library. PPM captures are compared in the harness, not with golden images.
 
-The compositor and the client are C; the scenarios are Python 3 with no
-dependencies beyond the standard library. PPM captures are compared in the
-harness, not with golden images.
+`lib/control` is the canonical copy of the control channel: `wet-wm` compiles it
+and `dwl-wlrain` keeps a synced copy.
 
 ## Build and run
 
-It needs an installed `wlrain-0.21` with the effects (`dwl2-wlroots`, branch
-`cippp`), wayland, wayland-protocols, pixman and Vulkan/EGL headers:
+It needs `wlrain-0.21` with the effects (the `cippp` branch of wlrain, installed
+or reached through the uninstalled pkg-config files of its build directory),
+plus wayland, wayland-protocols, pixman, xkbcommon and the Vulkan/EGL headers:
 
 ```sh
+# If wlrain is not installed, build it first and point pkg-config at it:
+#   meson setup wlrain/build && ninja -C wlrain/build
+#   export PKG_CONFIG_PATH="$PWD/../wlrain/build/meson-uninstalled"
 meson setup build
 ninja -C build
 meson test -C build            # every scenario, on the ambient renderer
@@ -35,13 +37,13 @@ numbers. A single scenario runs the same way:
 meson test -C build shadow_falloff --verbose
 ```
 
-CI runs the same suite on a hosted runner (`.github/workflows/ci.yml`): the
-wlroots fork is built from its own repository with the uninstalled pkg-config
-files, and the tests run on llvmpipe with `WLR_RENDERER_FORCE_SOFTWARE`, GLES2
-only — the Vulkan renderer will not start without a DRM node that matches a
-Vulkan device. It needs the `WLROOTS_DEPLOY_KEY` secret, a read-only deploy key
-of the fork; the job says so by name when it is missing.
+CI runs the same suite on a hosted runner (`.github/workflows/ci.yml`): wlrain
+is built from its own repository with the uninstalled pkg-config files, and the
+tests run on llvmpipe with `WLR_RENDERER_FORCE_SOFTWARE`, GLES2 only — the
+Vulkan renderer will not start without a DRM node that matches a Vulkan device.
+A second job repeats the suite under two Mesa tracks (PPA versions) to see a
+Mesa update move the pixels.
 
-The project documentation — the effects' architecture, the scenarios' intent,
-the numbers they measure and the decisions behind them — lives in the umbrella
-repository [`cippp/dwl2`](https://github.com/cippp/dwl2), under `docs/`.
+## Licence
+
+MIT; see [`LICENSE`](LICENSE).
