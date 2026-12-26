@@ -8,6 +8,9 @@ on:
 jobs:
   headless:
     runs-on: ubuntu-24.04
+    env:
+      # umbrella is C23; noble's default GCC 13 does not accept -std=c23.
+      CC: gcc-14
     steps:
       - uses: actions/checkout@v4
 
@@ -27,7 +30,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential meson ninja-build pkg-config python3 \
+            build-essential gcc-14 meson ninja-build pkg-config python3 \
             libwayland-dev wayland-protocols libpixman-1-dev libdrm-dev \
             libxkbcommon-dev libinput-dev libudev-dev libseat-dev \
             libdisplay-info-dev libliftoff-dev libegl-dev libgles-dev \
@@ -118,6 +121,8 @@ jobs:
   mesa:
     name: suite, Mesa (${{ matrix.track }})
     runs-on: ubuntu-24.04
+    env:
+      CC: gcc-14
     continue-on-error: ${{ !matrix.blocking }}
     strategy:
       fail-fast: false
@@ -150,7 +155,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get install -y --no-install-recommends \
-            build-essential meson ninja-build pkg-config python3 \
+            build-essential gcc-14 meson ninja-build pkg-config python3 \
             libwayland-dev wayland-protocols libpixman-1-dev libdrm-dev \
             libxkbcommon-dev libinput-dev libudev-dev libseat-dev \
             libdisplay-info-dev libliftoff-dev libegl-dev libgles-dev \
