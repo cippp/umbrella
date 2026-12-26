@@ -79,13 +79,14 @@ jobs:
 
       # GLES2 with WLR_RENDERER_FORCE_SOFTWARE keeps drm_fd at -1, and the only
       # allocator that can then feed a GL renderer is udmabuf: wlroots turns
-      # memfds into dmabufs through /dev/udmabuf. Load the module and check the
-      # node here, with a name, rather than letting the scenarios die later at
-      # "couldn't create allocator".
+      # memfds into dmabufs through /dev/udmabuf. Load the module and print the
+      # node; some runner kernels (7.0.0-1020-azure) ship no matching
+      # modules-extra package, so a failed modprobe is not fatal by itself and
+      # the suite reports what the missing device really costs.
       - name: Software dmabuf device
         run: |
-          sudo modprobe udmabuf
-          ls -l /dev/udmabuf
+          sudo modprobe udmabuf || true
+          ls -l /dev/udmabuf || echo "no /dev/udmabuf on $(uname -r)"
 
       # The whole suite is under the `gpu` tag (a capture needs a renderer), so
       # `--no-suite gpu` would run only the two channel tests and mean nothing.
