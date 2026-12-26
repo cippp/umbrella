@@ -206,7 +206,8 @@ jobs:
 
       - name: Software dmabuf device
         run: |
-          sudo modprobe udmabuf
+          sudo modprobe udmabuf || true
+          sudo chmod 666 /dev/udmabuf
           ls -l /dev/udmabuf
 
       # The same renderer and the same environment as `headless`: the Mesa
