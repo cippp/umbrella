@@ -44,6 +44,16 @@ Vulkan renderer will not start without a DRM node that matches a Vulkan device.
 A second job repeats the suite under two Mesa tracks (PPA versions) to see a
 Mesa update move the pixels.
 
+## Vibe coding
+
+This is a **vibe coding** project: most of the code and documentation were
+written with [DeepSeek](https://www.deepseek.com) in
+[Freebuff](https://freebuff.com), after many discussions with
+[Lumo](https://lumo.proton.me), and with ideas from
+[scenefx](https://github.com/wlrfx/scenefx). The human maintainer set the
+direction and tested the result; correctness rests on the test suites, pixel
+checks and benchmarks, not on the authorship.
+
 ## Licence
 
 MIT; see [`LICENSE`](LICENSE).
