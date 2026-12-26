@@ -26,7 +26,7 @@ jobs:
           if [ -z "$KEY" ]; then
             echo "::error::WLROOTS_DEPLOY_KEY is not set. The wlroots fork is" \
               "private and the default GITHUB_TOKEN only reads this repository." \
-              "Add a read-only deploy key of dwl2-wlroots as a repository" \
+              "Add a read-only deploy key of wlrain as a repository" \
               "secret, or make the fork public."
             exit 1
           fi
@@ -34,7 +34,7 @@ jobs:
       - name: Check out the wlroots fork
         uses: actions/checkout@v4
         with:
-          repository: ${{ github.repository_owner }}/dwl2-wlroots
+          repository: ${{ github.repository_owner }}/wlrain
           ref: cippp
           path: .wlroots-fork
           ssh-key: ${{ secrets.WLROOTS_DEPLOY_KEY }}
@@ -155,7 +155,7 @@ jobs:
           if [ -z "$KEY" ]; then
             echo "::error::WLROOTS_DEPLOY_KEY is not set. The wlroots fork is" \
               "private and the default GITHUB_TOKEN only reads this repository." \
-              "Add a read-only deploy key of dwl2-wlroots as a repository" \
+              "Add a read-only deploy key of wlrain as a repository" \
               "secret, or make the fork public."
             exit 1
           fi
@@ -163,7 +163,7 @@ jobs:
       - name: Check out the wlroots fork
         uses: actions/checkout@v4
         with:
-          repository: ${{ github.repository_owner }}/dwl2-wlroots
+          repository: ${{ github.repository_owner }}/wlrain
           ref: cippp
           path: .wlroots-fork
           ssh-key: ${{ secrets.WLROOTS_DEPLOY_KEY }}
