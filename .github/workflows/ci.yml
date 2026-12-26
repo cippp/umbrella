@@ -33,7 +33,7 @@ jobs:
             libdisplay-info-dev libliftoff-dev libegl-dev libgles-dev \
             libgbm-dev libvulkan-dev glslang-tools hwdata \
             libgl1-mesa-dri mesa-vulkan-drivers \
-            libffi-dev libexpat1-dev libxml2-dev libpcre2-dev
+            libffi-dev libexpat1-dev libxml2-dev libpcre2-dev liblcms2-dev
 
       # The fork's minimums are above the distro packages (wayland 1.24,
       # libdrm 2.4.134, xkbcommon 1.8, pixman 0.46) and the pinned
@@ -156,7 +156,7 @@ jobs:
             libdisplay-info-dev libliftoff-dev libegl-dev libgles-dev \
             libgbm-dev libvulkan-dev glslang-tools hwdata \
             libgl1-mesa-dri mesa-vulkan-drivers \
-            libffi-dev libexpat1-dev libxml2-dev libpcre2-dev
+            libffi-dev libexpat1-dev libxml2-dev libpcre2-dev liblcms2-dev
 
       # What the job actually ran on: the summary line names the track, and the
       # versions are here for the log of the run that went red.
