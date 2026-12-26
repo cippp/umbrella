@@ -61,6 +61,14 @@ jobs:
             -Dxwayland=disabled -Dexamples=false -Dtests=false
           meson compile -C wlroots-build
 
+      # The wayland fallback installs a wayland-scanner-uninstalled.pc with no
+      # wayland_scanner variable, and it shadows the system one; umbrella asks
+      # for that variable. The scanner itself is the system tool either way.
+      - name: Point the scanner at the system tool
+        run: |
+          echo 'wayland_scanner=/usr/bin/wayland-scanner' \
+            >> wlroots-build/meson-uninstalled/wayland-scanner-uninstalled.pc
+
       # The uninstalled pkg-config files point into the build tree, so nothing
       # is installed and no prefix has to be cleaned between runs.
       - name: Build umbrella
@@ -182,6 +190,11 @@ jobs:
             --wrap-mode=forcefallback -Dlibdrm:intel=disabled \
             -Dxwayland=disabled -Dexamples=false -Dtests=false
           meson compile -C wlroots-build
+
+      - name: Point the scanner at the system tool
+        run: |
+          echo 'wayland_scanner=/usr/bin/wayland-scanner' \
+            >> wlroots-build/meson-uninstalled/wayland-scanner-uninstalled.pc
 
       - name: Build umbrella
         run: |
