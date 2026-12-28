@@ -115,8 +115,11 @@ class Channel:
 class Compositor:
     """A running compositor and the captures taken from it."""
 
-    def __init__(self, exe, width, height, renderer=None, args=None, bus=None):
-        self.runtime = tempfile.mkdtemp()
+    def __init__(self, exe, width, height, renderer=None, args=None, bus=None,
+                 runtime=None):
+        # `runtime` is the `$XDG_RUNTIME_DIR` to start in, for a scenario that
+        # puts something there before the compositor starts; fresh by default
+        self.runtime = runtime if runtime is not None else tempfile.mkdtemp()
         os.chmod(self.runtime, 0o700)
         self.control_path = os.path.join(self.runtime, "control.sock")
         # The client's channel runs the other way round: this process listens and
